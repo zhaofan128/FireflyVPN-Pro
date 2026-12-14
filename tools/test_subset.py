@@ -56,7 +56,7 @@ def start_sb(nodes):
         except Exception:
             pass
         log = open(log_path, errors="ignore").read()
-        m = re.search(r"initialize outbound\[(\d+)\]", log)
+        m = re.search(r"(?:initialize outbound|outbounds)\[(\d+)\]", log)
         if m:
             idx = int(m.group(1)) - 1
             if 0 <= idx < len(nodes):

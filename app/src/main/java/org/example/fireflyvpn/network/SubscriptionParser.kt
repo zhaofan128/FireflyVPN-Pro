@@ -186,7 +186,8 @@ class SubscriptionParser(context: Context, clientOverride: OkHttpClient? = null)
      * 格式: vmess://base64-encoded-json
      */
     private fun parseVmessLink(link: String): Node {
-        val base64Content = link.removePrefix("vmess://")
+        // 部分订阅会在 vmess 链接后追加 #备注，直接参与 Base64 解码会导致节点被丢弃
+        val base64Content = link.removePrefix("vmess://").substringBefore("#")
         val jsonStr = decodeBase64Compat(base64Content)
         val json = gson.fromJson(jsonStr, JsonObject::class.java)
         

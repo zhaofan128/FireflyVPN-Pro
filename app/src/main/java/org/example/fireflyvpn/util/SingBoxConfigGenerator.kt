@@ -487,7 +487,10 @@ class SingBoxConfigGenerator {
                 listOf("type", "network", "transport").map { uri.getQueryParameter(it) }
             }
             NodeType.VMESS -> {
-                val config = gson.fromJson(decodeBase64Compat(link.removePrefix("vmess://")), JsonObject::class.java)
+                val config = gson.fromJson(
+                    decodeBase64Compat(link.removePrefix("vmess://").substringBefore("#")),
+                    JsonObject::class.java
+                )
                 listOf("net", "network", "transport").map { parseJsonString(config.get(it)) }
             }
             else -> emptyList()
@@ -589,7 +592,7 @@ class SingBoxConfigGenerator {
     
     private fun createVmessOutbound(node: Node): JsonObject {
         val rawLink = node.getRawLinkPlain()
-        val base64Content = rawLink.removePrefix("vmess://")
+        val base64Content = rawLink.removePrefix("vmess://").substringBefore("#")
         val jsonStr = decodeBase64Compat(base64Content)
         val vmessConfig = gson.fromJson(jsonStr, JsonObject::class.java)
         

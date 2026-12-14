@@ -89,6 +89,25 @@ def normalize_flow(flow):
     return flow
 
 
+SS_METHOD_ALIASES = {
+    "chacha20-poly1305": "chacha20-ietf-poly1305",
+    "chacha20": "chacha20-ietf",
+    "aes-128-cfb": "aes-128-gcm",
+    "aes-256-cfb": "aes-256-gcm",
+}
+SS_METHODS = {
+    "aes-128-gcm", "aes-192-gcm", "aes-256-gcm",
+    "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305",
+    "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
+}
+
+
+def normalize_ss_method(method):
+    method = (method or "").strip().lower()
+    method = SS_METHOD_ALIASES.get(method, method)
+    return method if method in SS_METHODS else None
+
+
 def tls_obj(enabled=True, sni=None, insecure=False, alpn=None, fp=None, reality=None):
     t = {"enabled": enabled}
     if sni:
@@ -98,6 +117,9 @@ def tls_obj(enabled=True, sni=None, insecure=False, alpn=None, fp=None, reality=
     if alpn:
         t["alpn"] = [a.strip() for a in alpn.split(",") if a.strip()]
     fp = normalize_fingerprint(fp)
+    if reality:
+        # reality 客户端必须启用 uTLS
+        fp = fp or "chrome"
     if fp:
         t["utls"] = {"enabled": True, "fingerprint": fp}
     if reality:
@@ -170,6 +192,9 @@ def parse_link(link):
             server, port = parse_hostport(hostpart)
         if not server or not (0 < port < 65536) or not method:
             return None
+        method = normalize_ss_method(method)
+        if not method:
+            return None
         out = {"type": "shadowsocks", "server": server, "server_port": port, "method": method, "password": password}
         q = urllib.parse.parse_qs(query)
         plugin = q1(q, "plugin")
@@ -205,7 +230,13 @@ def parse_link(link):
             if security in ("tls", "reality"):
                 reality = None
                 if security == "reality":
-                    reality = {"enabled": True, "public_key": q1(q, "pbk", default=""), "short_id": q1(q, "sid", default="")}
+                    reality = {
+                        "enabled": True,
+                        "public_key": q1(q, "pbk", "public_key", "publicKey", default=""),
+                        "short_id": q1(q, "sid", "short_id", "shortId", default=""),
+                    }
+                    if not reality["public_key"]:
+                        return None
                 out["tls"] = tls_obj(True, sni, insecure, alpn, fp, reality)
             t = build_transport(network, {"path": path, "host": host, "serviceName": q1(q, "serviceName") or q1(q, "path")})
             if t:
@@ -237,7 +268,7 @@ def parse_link(link):
                               truthy(q1(q, "insecure", "allowInsecure", default="0")),
                               q1(q, "alpn"), q1(q, "fp"))}
         obfs = q1(q, "obfs")
-        if obfs:
+        if obfs and obfs.lower() not in ("none", "null"):
             out["obfs"] = {"type": obfs, "password": q1(q, "obfs-password", "obfs_password", default="")}
         return {"proto": "hysteria2", "name": name, "server": server, "port": port, "outbound": out, "id": auth}
     if scheme == "tuic":
