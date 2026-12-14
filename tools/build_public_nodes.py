@@ -21,7 +21,7 @@ OUT_DIR = os.path.join(W, "out_nodes")
 
 MIN_OK_COUNT = 2
 MAX_AVG_DELAY = 4000
-LIMITS = {"jp": 12, "asia": 32, "us": 36, "all": 90}
+LIMITS = {"jp": 12, "asia": 32, "us": 36, "all": 60}
 
 # Cloudflare 共享出口/Worker 中继的网段，多人共用易触发账号风控，直接剔除。
 CF_PREFIXES = (
@@ -92,10 +92,6 @@ def avg_delay(node):
     return int(sum(delays) / len(delays)) if delays else 10 ** 9
 
 
-def format_delay(ms):
-    return f"{ms}ms" if ms < 1000 else f"{ms / 1000:.1f}s"
-
-
 def rewrite_name(link, name):
     base = link.split("#", 1)[0]
     return base + "#" + urllib.parse.quote(name)
@@ -130,7 +126,9 @@ def main():
         counters[group] = counters.get(group, 0) + 1
         index = counters[group]
         proto = PROTO_LABEL.get(node.get("proto", ""), node.get("proto", "").upper())
-        label = f"{flag} {country} {index:02d} · {proto} · {format_delay(avg_delay(node))} ★"
+        # 延迟是在 CI 机房测的，和用户本地差距很大，不写进节点名，避免误导；
+        # 客户端会用自己的 URL Test 显示真实延迟。
+        label = f"{flag} {country} {index:02d} · {proto}"
         record = {"name": label, "link": rewrite_name(node["link"], label), "avg": avg_delay(node)}
         buckets[group].append(record)
         buckets["all"].append(record)
