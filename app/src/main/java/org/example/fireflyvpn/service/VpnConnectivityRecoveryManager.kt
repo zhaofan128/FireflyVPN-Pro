@@ -42,25 +42,42 @@ class VpnConnectivityRecoveryManager(
     private val started = AtomicBoolean(false)
     private var nextAutomaticRefreshAllowedAt = 0L
     private var nextHealthCheckUrlIndex = 0
-    private val failedNodeIds = mutableMapOf<String, Long>()
+    private val failedNodeIds = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val autoSwitchTimestamps = ArrayDeque<Long>()
+    @Volatile private var cachedProbeClient: OkHttpClient? = null
+    @Volatile private var cachedProbePort: Int = -1
 
     fun start() {
         if (!started.compareAndSet(false, true)) return
         scope.launch(Dispatchers.IO) {
-            combine(
-                settingsRepository.vpnConnectivityRecoveryEnabled,
-                ServiceManager.vpnState,
-                ServiceManager.currentNode
-            ) { enabled, state, node -> MonitorState(enabled, state, node) }
-                .collectLatest { monitorState ->
-                    if (!monitorState.enabled ||
-                        monitorState.vpnState != VpnState.CONNECTED ||
-                        monitorState.node == null
-                    ) {
-                        return@collectLatest
+            try {
+                combine(
+                    settingsRepository.vpnConnectivityRecoveryEnabled,
+                    ServiceManager.vpnState,
+                    ServiceManager.currentNode
+                ) { enabled, state, node -> MonitorState(enabled, state, node) }
+                    .collectLatest { monitorState ->
+                        if (!monitorState.enabled ||
+                            monitorState.vpnState != VpnState.CONNECTED ||
+                            monitorState.node == null
+                        ) {
+                            return@collectLatest
+                        }
+                        try {
+                            monitorConnectedNode(monitorState.node)
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.e(TAG, "VPN health monitor failed", e)
+                            RuntimeLog.warn(TAG, "VPN health monitor failed", e)
+                        }
                     }
-                    monitorConnectedNode(monitorState.node)
-                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "VPN health monitor collector failed", e)
+                RuntimeLog.warn(TAG, "VPN health monitor collector failed", e)
+            }
         }
     }
 
@@ -98,13 +115,22 @@ class VpnConnectivityRecoveryManager(
 
     private suspend fun probe204ThroughVpn(): Boolean = withContext(Dispatchers.IO) {
         val socksPort = BoxVpnService.getInternalSocksPort() ?: return@withContext false
-        val client = OkHttpClient.Builder()
-            .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", socksPort)))
-            .connectTimeout(AppConfig.VPN_HEALTH_CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-            .readTimeout(AppConfig.VPN_HEALTH_CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-            .writeTimeout(AppConfig.VPN_HEALTH_CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-            .callTimeout(AppConfig.VPN_HEALTH_CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-            .build()
+        // 复用同一个探测客户端，避免频繁新建连接池导致线程/内存持续增长
+        val client = synchronized(this@VpnConnectivityRecoveryManager) {
+            if (cachedProbePort != socksPort || cachedProbeClient == null) {
+                cachedProbeClient?.connectionPool?.evictAll()
+                cachedProbeClient = OkHttpClient.Builder()
+                    .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", socksPort)))
+                    .connectTimeout(AppConfig.VPN_HEALTH_CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    .readTimeout(AppConfig.VPN_HEALTH_CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    .writeTimeout(AppConfig.VPN_HEALTH_CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    .callTimeout(AppConfig.VPN_HEALTH_CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    .retryOnConnectionFailure(false)
+                    .build()
+                cachedProbePort = socksPort
+            }
+            cachedProbeClient!!
+        }
         val urls = AppConfig.VPN_HEALTH_CHECK_URLS
         val url = urls[nextHealthCheckUrlIndex % urls.size]
         nextHealthCheckUrlIndex = (nextHealthCheckUrlIndex + 1) % urls.size
@@ -129,6 +155,10 @@ class VpnConnectivityRecoveryManager(
             return false
         }
         return try {
+            if (!tryReserveRecoveryAction()) {
+                RuntimeLog.info(TAG, "VPN recovery skipped to avoid rapid switching loop")
+                return false
+            }
             markNodeFailed(originalNode.id)
             val fallbackNode = findFallbackNode(originalNode)
             if (fallbackNode != null) {
@@ -139,14 +169,14 @@ class VpnConnectivityRecoveryManager(
                 ServiceManager.notifyMessage(
                     "${originalNode.getDisplayName()} 连接异常，已自动切换到 ${fallbackNode.getDisplayName()}"
                 )
-                reconnect(fallbackNode)
-                return true
+                val ok = reconnect(fallbackNode)
+                if (!ok) markNodeFailed(fallbackNode.id)
+                return ok
             }
             if (!needsSourceRefresh) {
                 RuntimeLog.warn(TAG, "VPN probe failed; reconnecting with the saved node configuration")
                 ServiceManager.notifyMessage("VPN 连通性异常，正在使用当前节点原配置重连")
-                reconnect(originalNode)
-                return true
+                return reconnect(originalNode)
             }
 
             if (SystemClock.elapsedRealtime() < nextAutomaticRefreshAllowedAt) {
@@ -165,8 +195,7 @@ class VpnConnectivityRecoveryManager(
             }
             if (plan == null) {
                 ServiceManager.notifyMessage("当前节点没有订阅来源，正在使用原配置重连")
-                reconnect(originalNode)
-                return true
+                return reconnect(originalNode)
             }
 
             val matchedNode = ReconnectNodeMatcher.findMatch(originalNode, plan.nodes)
@@ -212,13 +241,28 @@ class VpnConnectivityRecoveryManager(
                 "VPN recovery matched node by ${ReconnectNodeMatcher.matchType(originalNode, matchedNode)}"
             )
             ServiceManager.notifyMessage("已匹配 ${reconnectNode.name}，正在自动重连")
-            reconnect(reconnectNode)
-            true
+            return reconnect(reconnectNode)
         } finally {
             GlobalTestExecution.endFetching()
         }
     }
 
+    private fun tryReserveRecoveryAction(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        while (autoSwitchTimestamps.isNotEmpty() &&
+            now - autoSwitchTimestamps.first() > AppConfig.VPN_AUTO_SWITCH_WINDOW_MS
+        ) {
+            autoSwitchTimestamps.removeFirst()
+        }
+        if (autoSwitchTimestamps.size >= AppConfig.VPN_AUTO_SWITCH_MAX_PER_WINDOW) return false
+        if (autoSwitchTimestamps.isNotEmpty() &&
+            now - autoSwitchTimestamps.last() < AppConfig.VPN_AUTO_SWITCH_MIN_INTERVAL_MS
+        ) {
+            return false
+        }
+        autoSwitchTimestamps.addLast(now)
+        return true
+    }
 
     private fun markNodeFailed(nodeId: String) {
         failedNodeIds[nodeId] = SystemClock.elapsedRealtime()
@@ -227,9 +271,10 @@ class VpnConnectivityRecoveryManager(
     /** 当前节点确认不可用后，优先切换到同分组里延迟最低的备用节点。 */
     private suspend fun findFallbackNode(originalNode: Node): Node? {
         val now = SystemClock.elapsedRealtime()
-        failedNodeIds.entries.removeAll {
+        val expired = failedNodeIds.entries.filter {
             now - it.value > AppConfig.VPN_FAILED_NODE_COOLDOWN_MS
         }
+        expired.forEach { failedNodeIds.remove(it.key, it.value) }
         val nodeDao = AppDatabase.getInstance(appContext).nodeDao()
         val candidates = when {
             originalNode.source == NodeSource.FAVORITE -> nodeDao.getFavoriteNodes().first()
@@ -244,7 +289,7 @@ class VpnConnectivityRecoveryManager(
         }
         val usable = candidates.filter { node ->
             node.id != originalNode.id &&
-                node.id !in failedNodeIds &&
+                !failedNodeIds.containsKey(node.id) &&
                 node.isAvailable &&
                 node.autoTestStatus != "CONFIG_FAILED" &&
                 !(node.type == originalNode.type &&
@@ -255,10 +300,20 @@ class VpnConnectivityRecoveryManager(
             ?: usable.firstOrNull()
     }
 
-    private suspend fun reconnect(node: Node) {
-        settingsRepository.setSelectedNodeId(node.id)
-        val proxyMode = settingsRepository.proxyMode.first()
-        ServiceManager.startVpn(appContext, node, proxyMode)
+    private suspend fun reconnect(node: Node): Boolean {
+        return try {
+            settingsRepository.setSelectedNodeId(node.id)
+            val proxyMode = settingsRepository.proxyMode.first()
+            ServiceManager.startVpn(appContext, node, proxyMode)
+            true
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to auto reconnect VPN", e)
+            RuntimeLog.error(TAG, "VPN auto reconnect failed", e)
+            runCatching { ServiceManager.notifyError("自动重连失败，请手动重试或切换节点") }
+            false
+        }
     }
 
     private data class MonitorState(

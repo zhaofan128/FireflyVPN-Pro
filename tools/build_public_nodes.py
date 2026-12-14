@@ -1,7 +1,7 @@
 import json, re, base64, os, urllib.parse
 
 W = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.join(W, 'results_working_geo.json')
+SRC = os.path.join(W, 'results_v2.json')
 OUT_DIR = os.path.join(W, 'out_nodes')
 os.makedirs(OUT_DIR, exist_ok=True)
 
@@ -17,10 +17,7 @@ LABELS = {
     ('anytls', 'ip5.934618.xyz'): ('us', '🇫🇷 法国 巴黎 AnyTLS'),
     ('hysteria2', 'de-tg.fastlanehosting.ru'): ('us', '🇩🇪 德国 Fastlane Hy2'),
     ('hysteria2', '178.17.58.55'): ('us', '🇩🇪 德国 法兰克福 Hy2'),
-    ('vmess', '104.16.6.70'): ('us', '🇺🇸 美国 Cloudflare VMess-1'),
-    ('vmess', '172.66.0.1'): ('us', '🇺🇸 美国 Cloudflare VMess-2'),
-    ('vmess', '199.181.197.1'): ('us', '🇺🇸 美国 Cloudflare VMess-3'),
-    ('vmess', '104.27.0.1'): ('us', '🇺🇸 美国 Cloudflare VMess-4'),
+    ('ss', '3.10.170.123'): ('us', '🇩🇪 德国 法兰克福 SS'),
 }
 
 def rewrite_name(link, name):
@@ -37,7 +34,7 @@ def rewrite_name(link, name):
     base = link.split('#', 1)[0]
     return base + '#' + urllib.parse.quote(name)
 
-nodes = [n for n in json.load(open(SRC)) if n.get('ok_count', 0) >= 2]
+nodes = [n for n in json.load(open(SRC)) if n.get('ok_count', 0) >= 2 and n.get('proto') != 'vmess']
 # 计算平均延迟用于排序
 for n in nodes:
     ds = n.get('delays') or []
@@ -59,7 +56,7 @@ for n in sorted(nodes, key=lambda x: (x['_avg'], x['server'])):
     # 节点名带上实测延迟，方便用户直观看速
     avg = n['_avg']
     eta = f'{avg}ms' if avg < 1000 else f'{avg/1000:.1f}s'
-    stable = '★' if n.get('ok_count', 0) >= 4 else '☆'
+    stable = '★' if n.get('ok_count', 0) >= 2 else '☆'
     full = f'{label} {eta} {stable}'
     link = rewrite_name(n['link'], full)
     rec = {'name': full, 'link': link, 'avg': avg, 'ok': n.get('ok_count')}

@@ -49,7 +49,13 @@ object PublicNodeCatalog {
     ): List<ParsedFireflySubscriptionGroup> =
         coroutineScope {
             groups.map { spec ->
-                async(Dispatchers.IO) { loadGroup(context, parser, spec, api) }
+                async(Dispatchers.IO) {
+                    try {
+                        loadGroup(context, parser, spec, api)
+                    } catch (e: Exception) {
+                        null
+                    }
+                }
             }.awaitAll().filterNotNull()
         }
 
@@ -60,7 +66,11 @@ object PublicNodeCatalog {
         api: ApiService
     ): ParsedFireflySubscriptionGroup? {
         val spec = groups.firstOrNull { it.sourceId == sourceId } ?: return null
-        return withContext(Dispatchers.IO) { loadGroup(context, parser, spec, api) }
+        return try {
+            withContext(Dispatchers.IO) { loadGroup(context, parser, spec, api) }
+        } catch (e: Exception) {
+            null
+        }
     }
 
     private suspend fun loadGroup(
@@ -69,7 +79,9 @@ object PublicNodeCatalog {
         spec: GroupSpec,
         api: ApiService
     ): ParsedFireflySubscriptionGroup? {
-        val content = fetchRemote(spec.assetName, api) ?: readAsset(context, spec.assetName)
+        val content = runCatching { fetchRemote(spec.assetName, api) }.getOrNull()
+            ?: runCatching { readAsset(context, spec.assetName) }.getOrNull()
+            ?: return null
         return runCatching {
             val nodes = parser.parseSubscription(content).distinctBy { it.getRawLinkPlain().trim() }
             if (nodes.isEmpty()) return null

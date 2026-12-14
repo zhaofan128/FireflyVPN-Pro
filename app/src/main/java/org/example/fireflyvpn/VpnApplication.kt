@@ -27,6 +27,14 @@ class VpnApplication : Application() {
         RuntimeLog.init(this)
         RuntimeLog.info("App", "Application started")
 
+        val defaultCrashHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                RuntimeLog.error("Crash", "Uncaught exception on ${thread.name}", throwable)
+            }
+            defaultCrashHandler?.uncaughtException(thread, throwable)
+        }
+
         connectivityRecoveryManager = VpnConnectivityRecoveryManager(this, applicationScope)
         connectivityRecoveryManager.start()
         
