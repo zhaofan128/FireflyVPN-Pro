@@ -1,8 +1,8 @@
 // Top-level build file where you can add configuration options common to all sub-projects/modules.
 buildscript {
     repositories {
-        maven { url = uri("https://maven.aliyun.com/repository/public") }
         mavenCentral()
+        maven { url = uri("https://maven.aliyun.com/repository/public") }
     }
     dependencies {
         classpath("com.github.megatronking.stringfog:gradle-plugin:5.1.0")

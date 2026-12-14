@@ -869,7 +869,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (parsedNodes != null) {
                 val nodesForGroup = parsedNodes.mapIndexed { nodeIndex, node ->
                     node.copy(
-                        id = stableSubscriptionNodeId(groupId, node.id),
+                        // 内置节点每次刷新都可能改显示名（地区编号/延迟），ID 必须只由
+                        // 配置本身决定，否则收藏和当前选中节点会在刷新后失效。
+                        id = stableSubscriptionNodeId(groupId, builtInNodeIdentity(node)),
                         source = NodeSource.SUBSCRIPTION,
                         subscriptionGroupId = groupId,
                         favoriteSourceNodeId = null,
@@ -964,6 +966,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             "sub_${UUID.nameUUIDFromBytes("$groupId|$identity".toByteArray(Charsets.UTF_8))}"
         }
+
+    /** 内置目录节点的稳定身份：忽略 #备注 变化，只保留连接配置。 */
+    private fun builtInNodeIdentity(node: Node): String =
+        node.getRawLinkPlain().substringBefore('#').trim()
     fun testAllNodes(targetNodes: List<Node>? = null) {
         viewModelScope.launch {
             if (GlobalTestExecution.isFetching()) {

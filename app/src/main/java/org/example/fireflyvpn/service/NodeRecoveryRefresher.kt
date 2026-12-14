@@ -209,7 +209,8 @@ internal class NodeRecoveryRefresher(context: Context) {
         )
         val nodes = parsedNodes.mapIndexed { index, node ->
             node.copy(
-                id = stableSubscriptionNodeId(resolvedGroupId, node.id),
+                // 与 MainViewModel 保持一致：内置节点 ID 只取连接配置，忽略显示名变化
+                id = stableSubscriptionNodeId(resolvedGroupId, node.getRawLinkPlain().substringBefore('#').trim()),
                 source = NodeSource.SUBSCRIPTION,
                 subscriptionGroupId = resolvedGroupId,
                 favoriteSourceNodeId = null,
