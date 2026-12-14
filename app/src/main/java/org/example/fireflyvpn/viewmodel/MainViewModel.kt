@@ -886,10 +886,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        val staleBuiltInGroupIds = existingGroups
-            .filter { isBuiltInSubscriptionGroup(it.id) && it.id !in catalogGroupIds }
-            .map { it.id }
-            .toSet()
+        // 仅在线目录完整拉取成功时才清理“目录里已不存在”的分组。
+        // 后端临时不可用时 catalogResult 为失败，此时若仍按 catalogGroupIds 清理，
+        // 会把所有在线分组连同节点一起删掉（用户侧表现为节点突然变少甚至清空）。
+        val staleBuiltInGroupIds = if (catalogResult.isSuccess) {
+            existingGroups
+                .filter { isBuiltInSubscriptionGroup(it.id) && it.id !in catalogGroupIds }
+                .map { it.id }
+                .toSet()
+        } else {
+            emptySet()
+        }
         val selectedNodeBeforeCleanup = settingsRepository.selectedNodeId.first()
             ?.let { nodeDao.getNodeById(it) }
         subscriptionDao.replaceBuiltInCatalog(

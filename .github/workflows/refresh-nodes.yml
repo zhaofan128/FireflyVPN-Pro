@@ -1,0 +1,106 @@
+name: Refresh Public Nodes
+
+on:
+  schedule:
+    # 每天 12:00 UTC（北京时间 20:00，晚高峰）实测一次，保证节点新鲜度
+    - cron: "0 12 * * *"
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: "每个节点的测试轮数（至少 2 轮才算稳定）"
+        required: false
+        default: "3"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: refresh-public-nodes
+  cancel-in-progress: true
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare sing-box
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/sb.tar.gz \
+            https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box-1.14.9-linux-amd64.tar.gz
+          tar xzf /tmp/sb.tar.gz -C tools
+          tools/sing-box-1.14.9-linux-amd64/sing-box version
+
+      - name: Fetch public node sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf tools/sources && mkdir -p tools/sources
+          while IFS= read -r url; do
+            [ -z "$url" ] && continue
+            name=$(echo "$url" | sed 's|https://raw.githubusercontent.com/||; s|/|_|g')
+            code=$(curl -sL --max-time 60 -o "tools/sources/$name" -w '%{http_code}' "$url" || echo 000)
+            size=$(wc -c < "tools/sources/$name")
+            echo "$code $size $name"
+            if [ "$code" != "200" ] || [ "$size" -lt 200 ]; then
+              rm -f "tools/sources/$name"
+            fi
+          done < tools/sources.txt
+          ls -l tools/sources | head -20
+
+      - name: Parse subscriptions
+        shell: bash
+        run: python3 tools/parse_nodes.py
+
+      - name: Test nodes through sing-box
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -n 65535 || true
+          ROUNDS="${{ inputs.rounds || '3' }}" TIMEOUT=5000 WORKERS=32 \
+            NODES_FILE=nodes_raw.json OUT_FILE=results_working.json \
+            python3 tools/test_subset.py
+
+      - name: Build node lists
+        shell: bash
+        run: python3 tools/build_public_nodes.py results_working.json --install
+
+      - name: Show summary
+        shell: bash
+        run: |
+          for f in jp asia us all; do
+            echo "=== $f ==="
+            wc -l < "nodes/$f.txt"
+            head -5 "nodes/$f.txt" || true
+          done
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-test-results
+          path: |
+            tools/results_working.json
+            tools/nodes_raw.json
+            tools/out_nodes/
+          retention-days: 7
+
+      - name: Commit refreshed nodes
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "firefly-node-bot"
+          git config user.email "firefly-node-bot@users.noreply.github.com"
+          git add nodes app/src/main/assets/public_nodes
+          if git diff --cached --quiet; then
+            echo "nodes unchanged"
+            exit 0
+          fi
+          git commit -m "chore(nodes): refresh tested public nodes $(date -u +%Y-%m-%d)"
+          git push

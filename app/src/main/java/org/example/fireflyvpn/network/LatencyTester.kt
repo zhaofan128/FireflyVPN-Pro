@@ -50,15 +50,10 @@ class LatencyTester {
                 LatencyResult(node.id, finalLatency, true)
                 
             } catch (e: java.net.ConnectException) {
-                val elapsed = (System.currentTimeMillis() - start).toInt()
-                val finalLatency = if (elapsed < 1) 1 else elapsed
-                
-                if (e.message?.contains("refused") == true) {
-                    Log.d(tag, "<<< TCPing REFUSED (Available): ${node.name}, ${finalLatency}ms")
-                    LatencyResult(node.id, finalLatency, true)
-                } else {
-                    throw e
-                }
+                // 端口被 RST/refused 只说明主机可达，代理服务并未在该端口运行，
+                // 之前把它视为“可用”会把死节点标成绿色并参与自动择优。
+                Log.w(tag, "<<< TCPing REFUSED (Unavailable): ${node.name}, ${e.message}")
+                LatencyResult(node.id, -2, false)
             } finally {
                 runCatching { socket.close() }
             }

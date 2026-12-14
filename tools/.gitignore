@@ -1,0 +1,9 @@
+sing-box-*/
+sources/
+nodes_raw.json
+subset.json
+subset.log
+test_run.log
+results_*.json
+out_nodes/
+__pycache__/

@@ -141,7 +141,9 @@ class VpnConnectivityRecoveryManager(
             .get()
             .build()
         runCatching {
-            client.newCall(request).execute().use { it.code == 204 }
+            // generate_204 正常返回 204，但部分代理/CDN 会返回 200 或 3xx 跳转；
+            // 只认 204 会把实际可用的节点误判为故障并触发反复切换。
+            client.newCall(request).execute().use { it.code in 200..399 }
         }.getOrDefault(false)
     }
 

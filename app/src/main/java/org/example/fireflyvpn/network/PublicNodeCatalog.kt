@@ -1,10 +1,12 @@
 package org.example.fireflyvpn.network
 
 import android.content.Context
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.example.fireflyvpn.AppConfig
@@ -18,25 +20,30 @@ import java.io.IOException
  * 客户端每次刷新节点时自动拉取最新版本（带短时内存缓存，失败立即回退本地 asset）。
  */
 object PublicNodeCatalog {
+    const val SOURCE_JP = "public-jp"
     const val SOURCE_ASIA = "public-asia"
     const val SOURCE_US = "public-us"
     const val SOURCE_ALL = "public-all"
 
-    private const val REMOTE_TIMEOUT_MS = 2_200L
+    private const val REMOTE_TIMEOUT_MS = 4_500L
     private const val CACHE_TTL_MS = 5 * 60 * 1000L
 
     private data class GroupSpec(val sourceId: String, val name: String, val assetName: String)
 
     private val groups = listOf(
-        GroupSpec(SOURCE_ASIA, "节点1 · 亚洲优选", "asia.txt"),
-        GroupSpec(SOURCE_US, "节点2 · 欧美线路", "us.txt"),
-        GroupSpec(SOURCE_ALL, "节点3 · 全部备用", "all.txt")
+        GroupSpec(SOURCE_JP, "节点1 · 日本专线", "jp.txt"),
+        GroupSpec(SOURCE_ASIA, "节点2 · 亚洲优选", "asia.txt"),
+        GroupSpec(SOURCE_US, "节点3 · 欧美线路", "us.txt"),
+        GroupSpec(SOURCE_ALL, "节点4 · 全部备用", "all.txt")
     )
 
     private val remoteBases = listOf(
         "https://raw.githubusercontent.com/zhaofan128/FireflyVPN-Pro/main/nodes",
-        "https://cdn.jsdelivr.net/gh/zhaofan128/FireflyVPN-Pro@main/nodes"
+        "https://cdn.jsdelivr.net/gh/zhaofan128/FireflyVPN-Pro@main/nodes",
+        "https://fastly.jsdelivr.net/gh/zhaofan128/FireflyVPN-Pro@main/nodes",
+        "https://gcore.jsdelivr.net/gh/zhaofan128/FireflyVPN-Pro@main/nodes"
     )
+
 
     private val remoteCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
 
@@ -79,34 +86,58 @@ object PublicNodeCatalog {
         spec: GroupSpec,
         api: ApiService
     ): ParsedFireflySubscriptionGroup? {
-        val content = runCatching { fetchRemote(spec.assetName, api) }.getOrNull()
-            ?: runCatching { readAsset(context, spec.assetName) }.getOrNull()
-            ?: return null
-        return runCatching {
-            val nodes = parser.parseSubscription(content).distinctBy { it.getRawLinkPlain().trim() }
-            if (nodes.isEmpty()) return null
-            ParsedFireflySubscriptionGroup(sourceId = spec.sourceId, name = spec.name, nodes = nodes)
-        }.getOrNull()
+        val remoteNodes = runCatching { fetchRemote(spec.assetName, api) }
+            .getOrNull()
+            ?.let { parseNodes(parser, it) }
+            .orEmpty()
+        // 远程文件可能被清空或格式损坏，此时必须回退到 APK 内置节点，
+        // 否则该分组会直接消失，表现为“节点越来越少”。
+        val nodes = remoteNodes.ifEmpty {
+            runCatching { readAsset(context, spec.assetName) }
+                .getOrNull()
+                ?.let { parseNodes(parser, it) }
+                .orEmpty()
+        }
+        if (nodes.isEmpty()) return null
+        return ParsedFireflySubscriptionGroup(sourceId = spec.sourceId, name = spec.name, nodes = nodes)
     }
+
+    private fun parseNodes(parser: SubscriptionParser, content: String) =
+        parser.parseSubscription(content).distinctBy { it.getRawLinkPlain().trim() }
 
     private suspend fun fetchRemote(assetName: String, api: ApiService): String? {
         val cached = remoteCache[assetName]
-        val now = System.currentTimeMillis()
-        if (cached != null && now - cached.first < CACHE_TTL_MS) return cached.second
+        if (cached != null && System.currentTimeMillis() - cached.first < CACHE_TTL_MS) return cached.second
         val content = withTimeoutOrNull(REMOTE_TIMEOUT_MS) {
-            coroutineScope {
-                remoteBases.map { base ->
-                    async {
-                        val url = "$base/$assetName"
-                        runCatching { api.getSubscription(url, AppConfig.HTTP_USER_AGENT) }.getOrNull()
-                    }
-                }.awaitAll().firstOrNull { !it.isNullOrBlank() && it.contains("://") }
-            }
+            raceRemote(assetName, api)
         }
         if (!content.isNullOrBlank()) {
-            remoteCache[assetName] = now to content
+            remoteCache[assetName] = System.currentTimeMillis() to content
         }
         return content
+    }
+
+    /**
+     * 并发请求多个镜像，谁先返回可用内容就用谁，避免被墙镜像拖慢整体刷新。
+     */
+    private suspend fun raceRemote(assetName: String, api: ApiService): String? = coroutineScope {
+        val pending = remoteBases.map { base ->
+            async {
+                runCatching {
+                    api.getSubscription("$base/$assetName", AppConfig.HTTP_USER_AGENT)
+                }.getOrNull()?.takeIf { it.contains("://") }
+            }
+        }.toMutableList()
+        var winner: String? = null
+        while (winner == null && pending.isNotEmpty()) {
+            val (deferred, content) = select<Pair<Deferred<String?>, String?>> {
+                pending.forEach { candidate -> candidate.onAwait { candidate to it } }
+            }
+            pending.remove(deferred)
+            winner = content
+        }
+        pending.forEach { it.cancel() }
+        winner
     }
 
     /** 清空远程节点缓存，供恢复刷新时强制拉取最新节点。 */

@@ -26,7 +26,8 @@ def truthy(v):
     return str(v).lower() in ("1", "true", "yes")
 
 def parse_hostport(netloc):
-    # strip userinfo
+    # strip userinfo and trailing path (e.g. "host:443/?type=ws")
+    netloc = netloc.split("/", 1)[0]
     if "@" in netloc:
         netloc = netloc.rsplit("@", 1)[1]
     if netloc.startswith("["):
@@ -70,6 +71,24 @@ def build_transport(network, params, host=None, path=None):
         return {"type": "quic"}
     return None
 
+def normalize_fingerprint(fp):
+    # sing-box 只认 chrome/firefox/safari/ios/android/edge/360/qq/random 等
+    if not fp:
+        return None
+    fp = fp.strip().lower()
+    return fp if fp in ("chrome", "firefox", "safari", "ios", "android", "edge", "360", "qq", "random") else "chrome"
+
+
+def normalize_flow(flow):
+    # 部分订阅使用 xtls-rprx-vision-udp443，sing-box 不支持该后缀
+    if not flow:
+        return None
+    flow = flow.strip()
+    if flow.startswith("xtls-rprx-vision"):
+        return "xtls-rprx-vision"
+    return flow
+
+
 def tls_obj(enabled=True, sni=None, insecure=False, alpn=None, fp=None, reality=None):
     t = {"enabled": enabled}
     if sni:
@@ -78,6 +97,7 @@ def tls_obj(enabled=True, sni=None, insecure=False, alpn=None, fp=None, reality=
         t["insecure"] = True
     if alpn:
         t["alpn"] = [a.strip() for a in alpn.split(",") if a.strip()]
+    fp = normalize_fingerprint(fp)
     if fp:
         t["utls"] = {"enabled": True, "fingerprint": fp}
     if reality:
@@ -179,7 +199,7 @@ def parse_link(link):
         alpn = q1(q, "alpn")
         if scheme == "vless":
             out = {"type": "vless", "server": server, "server_port": port, "uuid": auth}
-            flow = q1(q, "flow")
+            flow = normalize_flow(q1(q, "flow"))
             if flow:
                 out["flow"] = flow
             if security in ("tls", "reality"):
