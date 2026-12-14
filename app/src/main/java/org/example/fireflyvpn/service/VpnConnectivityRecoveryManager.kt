@@ -16,7 +16,11 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.example.fireflyvpn.AppConfig
+import org.example.fireflyvpn.data.local.AppDatabase
+import org.example.fireflyvpn.data.model.DEFAULT_SUBSCRIPTION_GROUP_ID
+import org.example.fireflyvpn.data.model.FAVORITES_NODE_GROUP_ID
 import org.example.fireflyvpn.data.model.Node
+import org.example.fireflyvpn.data.model.NodeSource
 import org.example.fireflyvpn.data.model.VpnState
 import org.example.fireflyvpn.data.repository.SettingsRepository
 import org.example.fireflyvpn.network.NetworkClient
@@ -38,6 +42,7 @@ class VpnConnectivityRecoveryManager(
     private val started = AtomicBoolean(false)
     private var nextAutomaticRefreshAllowedAt = 0L
     private var nextHealthCheckUrlIndex = 0
+    private val failedNodeIds = mutableMapOf<String, Long>()
 
     fun start() {
         if (!started.compareAndSet(false, true)) return
@@ -60,7 +65,7 @@ class VpnConnectivityRecoveryManager(
     }
 
     private suspend fun monitorConnectedNode(originalNode: Node) {
-        delay(AppConfig.VPN_HEALTH_CHECK_INTERVAL_MS)
+        delay(AppConfig.VPN_HEALTH_CHECK_INITIAL_DELAY_MS)
         while (currentCoroutineContext().isActive && ServiceManager.vpnState.value == VpnState.CONNECTED) {
             if (probe204ThroughVpn()) {
                 delay(AppConfig.VPN_HEALTH_CHECK_INTERVAL_MS)
@@ -79,13 +84,6 @@ class VpnConnectivityRecoveryManager(
             }
 
             val needsSourceRefresh = refresher.hasRefreshSource(originalNode)
-            val now = SystemClock.elapsedRealtime()
-            if (needsSourceRefresh && now < nextAutomaticRefreshAllowedAt) {
-                RuntimeLog.info(TAG, "VPN recovery refresh is cooling down")
-                delay(AppConfig.VPN_HEALTH_CHECK_INTERVAL_MS)
-                continue
-            }
-
             if (needsSourceRefresh && NetworkClient.createUnderlyingNetworkClient(appContext, 1_000L) == null) {
                 RuntimeLog.info(TAG, "VPN recovery is waiting for a validated underlying network")
                 delay(AppConfig.VPN_HEALTH_CHECK_INTERVAL_MS)
@@ -131,6 +129,19 @@ class VpnConnectivityRecoveryManager(
             return false
         }
         return try {
+            markNodeFailed(originalNode.id)
+            val fallbackNode = findFallbackNode(originalNode)
+            if (fallbackNode != null) {
+                RuntimeLog.warn(
+                    TAG,
+                    "VPN probe failed; switching from ${originalNode.getDisplayName()} to ${fallbackNode.getDisplayName()}"
+                )
+                ServiceManager.notifyMessage(
+                    "${originalNode.getDisplayName()} 连接异常，已自动切换到 ${fallbackNode.getDisplayName()}"
+                )
+                reconnect(fallbackNode)
+                return true
+            }
             if (!needsSourceRefresh) {
                 RuntimeLog.warn(TAG, "VPN probe failed; reconnecting with the saved node configuration")
                 ServiceManager.notifyMessage("VPN 连通性异常，正在使用当前节点原配置重连")
@@ -138,9 +149,13 @@ class VpnConnectivityRecoveryManager(
                 return true
             }
 
+            if (SystemClock.elapsedRealtime() < nextAutomaticRefreshAllowedAt) {
+                RuntimeLog.info(TAG, "VPN recovery refresh is cooling down")
+                return false
+            }
             nextAutomaticRefreshAllowedAt =
                 SystemClock.elapsedRealtime() + AppConfig.VPN_RECOVERY_COOLDOWN_MS
-            RuntimeLog.warn(TAG, "VPN 204 probe failed three times; refreshing current node source")
+            RuntimeLog.warn(TAG, "VPN 204 probe failed; refreshing current node source")
             ServiceManager.notifyMessage("VPN 连通性异常，正在直连刷新当前节点分组")
             val plan = refresher.prepareFor(originalNode).getOrElse { error ->
                 Log.w(TAG, "Node refresh for VPN recovery failed", error)
@@ -202,6 +217,42 @@ class VpnConnectivityRecoveryManager(
         } finally {
             GlobalTestExecution.endFetching()
         }
+    }
+
+
+    private fun markNodeFailed(nodeId: String) {
+        failedNodeIds[nodeId] = SystemClock.elapsedRealtime()
+    }
+
+    /** 当前节点确认不可用后，优先切换到同分组里延迟最低的备用节点。 */
+    private suspend fun findFallbackNode(originalNode: Node): Node? {
+        val now = SystemClock.elapsedRealtime()
+        failedNodeIds.entries.removeAll {
+            now - it.value > AppConfig.VPN_FAILED_NODE_COOLDOWN_MS
+        }
+        val nodeDao = AppDatabase.getInstance(appContext).nodeDao()
+        val candidates = when {
+            originalNode.source == NodeSource.FAVORITE -> nodeDao.getFavoriteNodes().first()
+            !originalNode.subscriptionGroupId.isNullOrBlank() ->
+                nodeDao.getSubscriptionNodes(originalNode.subscriptionGroupId).first()
+            else -> {
+                val groupId = settingsRepository.selectedNodeGroupId.first()
+                if (groupId == FAVORITES_NODE_GROUP_ID) nodeDao.getFavoriteNodes().first()
+                else if (groupId == DEFAULT_SUBSCRIPTION_GROUP_ID) emptyList()
+                else nodeDao.getSubscriptionNodes(groupId).first()
+            }
+        }
+        val usable = candidates.filter { node ->
+            node.id != originalNode.id &&
+                node.id !in failedNodeIds &&
+                node.isAvailable &&
+                node.autoTestStatus != "CONFIG_FAILED" &&
+                !(node.type == originalNode.type &&
+                    node.server.equals(originalNode.server, ignoreCase = true) &&
+                    node.port == originalNode.port)
+        }
+        return usable.filter { it.latency > 0 }.minByOrNull { it.latency }
+            ?: usable.firstOrNull()
     }
 
     private suspend fun reconnect(node: Node) {

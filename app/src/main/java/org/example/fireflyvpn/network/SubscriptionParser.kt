@@ -13,6 +13,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+import java.io.IOException
 import java.net.URLDecoder
 import java.security.MessageDigest
 import org.example.fireflyvpn.util.SingBoxConfigGenerator
@@ -21,7 +22,8 @@ import org.example.fireflyvpn.util.SingBoxConfigGenerator
  * 订阅解析器 - 解析Base64编码的节点列表
  */
 class SubscriptionParser(context: Context, clientOverride: OkHttpClient? = null) {
-    
+
+    private val appContext = context.applicationContext
     private val gson = Gson()
     private val configGenerator = SingBoxConfigGenerator()
     private val tag = "SubscriptionParser"
@@ -109,6 +111,10 @@ class SubscriptionParser(context: Context, clientOverride: OkHttpClient? = null)
         url: String = AppConfig.SUBSCRIPTION_URL,
         userAgent: String = AppConfig.HTTP_USER_AGENT
     ): Result<ParsedFireflySubscriptionGroup> = runCatching {
+        if (PublicNodeCatalog.isPublicSourceId(sourceId)) {
+            return@runCatching PublicNodeCatalog.loadGroup(appContext, this, sourceId, apiService)
+                ?: throw IOException("内置备用节点分组不存在")
+        }
         require(isTrustedFireflyUrl(url)) { "不是受信任的 Firefly 线路目录" }
         withTimeout(AppConfig.NODE_REQUEST_TIMEOUT_MS) {
             withContext(Dispatchers.IO) {

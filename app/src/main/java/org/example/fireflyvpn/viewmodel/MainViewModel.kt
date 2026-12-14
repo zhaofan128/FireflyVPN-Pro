@@ -22,6 +22,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import okhttp3.OkHttpClient
@@ -36,6 +37,7 @@ import org.example.fireflyvpn.data.repository.SettingsRepository
 import org.example.fireflyvpn.network.LatencyTester
 import org.example.fireflyvpn.network.NetworkClient
 import org.example.fireflyvpn.network.SpeedTestService
+import org.example.fireflyvpn.network.PublicNodeCatalog
 import org.example.fireflyvpn.network.SubscriptionParser
 import org.example.fireflyvpn.network.DownloadManager
 import org.example.fireflyvpn.network.FireflyAccessBanEvents
@@ -782,13 +784,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         showToast: Boolean,
         notifyPartialFailures: Boolean
     ): Boolean {
-        var catalogResult = subscriptionParser.fetchAndParseFireflyCatalog()
-        if (catalogResult.isFailure && !catalogResult.exceptionOrNull().isFireflyAccessBanned()) {
-            Log.w(tag, "Firefly catalog failed, retrying", catalogResult.exceptionOrNull())
-            catalogResult = subscriptionParser.fetchAndParseFireflyCatalog()
+        // 本地备用节点与在线目录并发加载；在线后端无响应时最多等待约 12 秒，避免卡住刷新
+        val (publicEntries, catalogResult) = coroutineScope {
+            val publicEntriesDeferred = async {
+                PublicNodeCatalog.load(getApplication(), subscriptionParser, NetworkClient.apiService)
+            }
+            var result = withTimeoutOrNull(8_000L) {
+                subscriptionParser.fetchAndParseFireflyCatalog()
+            } ?: Result.failure(IOException("在线节点目录请求超时"))
+            if (result.isFailure && !result.exceptionOrNull().isFireflyAccessBanned()) {
+                Log.w(tag, "Firefly catalog failed, retrying", result.exceptionOrNull())
+                result = withTimeoutOrNull(4_000L) {
+                    subscriptionParser.fetchAndParseFireflyCatalog()
+                } ?: result
+            }
+            publicEntriesDeferred.await() to result
         }
-        val entries = catalogResult.getOrElse { error ->
-            val message = error.message ?: "未知错误"
+        val remoteEntries = catalogResult.getOrNull().orEmpty()
+        val entries = publicEntries + remoteEntries
+        if (entries.isEmpty()) {
+            val message = catalogResult.exceptionOrNull()?.message ?: "未知错误"
             showNodeFetchToast(showToast, "内置节点分组更新失败: $message")
             return false
         }

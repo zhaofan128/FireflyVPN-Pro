@@ -49,12 +49,12 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = providers.environmentVariable("FIREFLY_APPLICATION_ID").getOrElse("org.example.fireflyvpn")
+        applicationId = providers.environmentVariable("FIREFLY_APPLICATION_ID").getOrElse("com.zhaofan128.fireflyvpn")
         buildConfigField("String", "API_BASE_URL", "\"$backendOrigin\"")
         minSdk = 24
         targetSdk = 35
-        versionCode = 27
-        versionName = "3.2.0"
+        versionCode = 28
+        versionName = "3.2.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

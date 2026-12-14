@@ -231,7 +231,7 @@ class SingBoxConfigGenerator {
                     nodes.forEach { outboundTags.add(it.id) }
                     add("outbounds", outboundTags)
                     addProperty("url", AppConfig.URL_TEST_URL)
-                    addProperty("interval", "10m")
+                    addProperty("interval", "3m")
                     addProperty("tolerance", 50)
                 })
                 
@@ -442,9 +442,9 @@ class SingBoxConfigGenerator {
             nodes.forEach { outboundTags.add(it.id) }
             add("outbounds", outboundTags)
             addProperty("url", AppConfig.URL_TEST_URL)
-            addProperty("interval", "10m") 
+            addProperty("interval", "3m")
             addProperty("tolerance", 50)
-            addProperty("interrupt_exist_connections", false)
+            addProperty("interrupt_exist_connections", true)
         }
         outbounds.add(urlTestGroup)
         

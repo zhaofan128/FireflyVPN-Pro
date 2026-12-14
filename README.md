@@ -1,4 +1,4 @@
-# 流萤加速器（FireflyVPN）
+# 流萤加速器（FireflyVPN）· Pro 优化版
 
 <p align="center">
   <img src="./images/firefly.jpg" width="108" alt="FireflyVPN Logo">
@@ -7,6 +7,21 @@
 <p align="center">
   基于 sing-box 的 Android VPN 客户端，专注于节点管理、智能分流、网络测试与稳定连接。
 </p>
+
+## 🔧 本仓库优化说明
+
+本仓库基于上游 [Iskongkongyo/FireflyVPN](https://github.com/Iskongkongyo/FireflyVPN) 修改，针对“显示已连接但实际不可用、频繁超时、可用节点少、美国节点慢”等问题做了如下优化：
+
+- **去除启动 10 秒广告**：`STARTUP_SPLASH_DURATION_SECONDS = 0`，启动后直接进入主界面。
+- **内置 20 个实测可用备用节点**：通过多轮真实代理延迟测试（sing-box + Clash API，双测速地址）筛选，按地区分为「亚洲优选」「欧美线路」「全部备用」三个内置分组，离线可用，不依赖原后端。
+- **节点可远程热更新**：客户端刷新节点时优先拉取本仓库 `nodes/` 目录下的最新节点文件，失败（或网络被墙）时自动回退到 APK 内置节点。
+- **连接健康检查与自动故障切换**：VPN 建立后约 1.2 秒开始探测，每 4 秒检测一次；连续 2 次失败立即将当前节点标记为不可用（冷却 2 分钟），并自动切换到同分组内延迟最低的其他可用节点，解决“假连接”问题。
+- **测速与自动择优更可靠**：URL 测试超时放宽到 5 秒并重试 2 次，测速地址改为国内可达性更好的 `http://www.gstatic.com/generate_204`；`urltest` 自动择优间隔由 10 分钟缩短为 3 分钟，且切换时主动断开旧连接。
+- **刷新不再被失效后端拖死**：本地备用节点与在线目录并发加载并设置超时上限，原后端不可用时也能快速展示可用节点。
+- **包名与版本**：`applicationId` 改为 `com.zhaofan128.fireflyvpn`，版本 `3.2.1 (28)`。
+
+> [!NOTE]
+> 免费公共节点天然存在时效性，仓库内节点为发布时实测存活结果。可通过 `tools/` 目录下的脚本重新采集测试并更新 `nodes/*.txt`，客户端刷新节点即可自动获取最新列表（需保持仓库名为 `FireflyVPN-Pro` 且默认分支为 `main`）。
 
 <p align="center">
   <img src="https://img.shields.io/badge/Android-7.0%2B-3DDC84" alt="Android 7.0+">
