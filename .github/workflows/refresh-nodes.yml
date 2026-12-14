@@ -103,4 +103,5 @@ jobs:
             exit 0
           fi
           git commit -m "chore(nodes): refresh tested public nodes $(date -u +%Y-%m-%d)"
+          git pull --rebase --autostash origin "${GITHUB_REF_NAME}"
           git push
