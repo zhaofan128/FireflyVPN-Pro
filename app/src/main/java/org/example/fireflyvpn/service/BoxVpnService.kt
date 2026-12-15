@@ -52,6 +52,7 @@ class BoxVpnService : VpnService() {
 
     companion object {
         private const val TAG = "BoxVpnService"
+        private const val KEY_PENDING_START_NODE = "pending_start_node"
         private const val CORE_STATUS_FRESH_MS = 3_500L
         private const val CORE_STATUS_STARTUP_GRACE_MS = 6_000L
         private const val SLOW_CORE_SHUTDOWN_MS = 2_000L
@@ -68,6 +69,10 @@ class BoxVpnService : VpnService() {
             private set
         
         var currentNodeName: String? = null
+            private set
+
+        @Volatile
+        var currentNodeId: String? = null
             private set
             
         // 褰撳墠娴侀噺缁熻
@@ -108,6 +113,7 @@ class BoxVpnService : VpnService() {
     private var stopJob: Job? = null
     private var lastStartId = 0
     private val isStopping = AtomicBoolean(false)
+    private val startGuardPrefs by lazy { getSharedPreferences("vpn_start_guard", MODE_PRIVATE) }
     private val resourceLock = Any()
     private val notificationLock = Any()
     @Volatile private var notificationUpdatesEnabled = false
@@ -205,8 +211,6 @@ class BoxVpnService : VpnService() {
                 val keepLanProxyPort = isRunning
                 if (keepLanProxyPort) stopVpnInternal()
 
-                setupLibboxForConfigCheck()
-
                 // 读取绕过局域网设置
                 val bypassLan = try {
                     settingsRepo.bypassLan.first()
@@ -245,25 +249,36 @@ class BoxVpnService : VpnService() {
                 } catch (e: Exception) {
                     AppConfig.HYSTERIA2_DEFAULT_BANDWIDTH_MBPS
                 }
-                val allNodes = filterCoreCompatibleNodes(rawNodes, hysteria2UploadMbps, hysteria2DownloadMbps)
-                require(allNodes.isNotEmpty()) { "当前分组没有兼容的节点" }
-                require(selectedNodeId == null || allNodes.any { it.id == selectedNodeId }) { "所选节点配置不兼容，请选择其他节点" }
+                disableNodeFromCrashedStart()
+                val compatibleNodes = filterCoreCompatibleNodes(rawNodes, hysteria2UploadMbps, hysteria2DownloadMbps)
+                require(compatibleNodes.isNotEmpty()) { "当前分组没有兼容的节点" }
+                require(selectedNodeId == null || compatibleNodes.any { it.id == selectedNodeId }) { "所选节点配置不兼容，请选择其他节点" }
+                // 只把当前节点交给核心：整组节点一次性启动时，任意一个坏节点都可能让
+                // 核心在初始化阶段 abort（表现为点连接闪退）。切换节点时再重启核心即可。
+                val activeStartNode = compatibleNodes.firstOrNull { it.id == selectedNodeId }
+                    ?: compatibleNodes.minByOrNull { if (it.latency > 0) it.latency else Int.MAX_VALUE }
+                    ?: compatibleNodes.first()
+                val allNodes = listOf(activeStartNode)
+                val effectiveNodeId = activeStartNode.id
+                Log.d(TAG, "Generating config with ${allNodes.size} node(s), selected: $effectiveNodeId")
+                RuntimeLog.info(TAG, "使用单节点启动：${activeStartNode.name}")
                 val lanProxy = readLanProxyConfig(settingsRepo, keepConfiguredPort = keepLanProxyPort)
                 val internalSocksPort = pickFreeInternalSocksPort(lanProxy)
                 
-                Log.d(TAG, "Generating config with ${allNodes.size} nodes, selected: $selectedNodeId, bypassLan: $bypassLan, ipv6Mode: $ipv6Mode, mtu: $vpnMtu, lanProxy: ${lanProxy.enabled}:http=${lanProxy.port},socks=${lanProxy.socksPort}, internalSocks=$internalSocksPort")
+                Log.d(TAG, "Generating config with ${allNodes.size} nodes, selected: $effectiveNodeId, bypassLan: $bypassLan, ipv6Mode: $ipv6Mode, mtu: $vpnMtu, lanProxy: ${lanProxy.enabled}:http=${lanProxy.port},socks=${lanProxy.socksPort}, internalSocks=$internalSocksPort")
 
                 // 3. 确保规则集文件存在（从 assets 拷贝兜底）
                 RuleManager.ensureRuleSets(application)
 
                 // 4. 生成sing-box配置
                 if (isStopping.get()) return@launch
+                markPendingStartNode(activeStartNode.id)
                 startWithNodeIsolation(
-                    allNodes, selectedNodeId, nodeName, internalSocksPort, restoreSelection = systemStart
+                    allNodes, effectiveNodeId, nodeName, internalSocksPort, restoreSelection = systemStart
                 ) { candidates ->
                     configGenerator.generateConfig(
                         candidates,
-                        selectedNodeId,
+                        effectiveNodeId,
                         proxyMode,
                         bypassLan,
                         ipv6Mode,
@@ -486,13 +501,18 @@ class BoxVpnService : VpnService() {
     private fun selectNodeInternal(nodeId: String) {
         serviceScope.launch {
             try {
-                // 选择 proxy 组的节点
-                commandClient?.selectOutbound("proxy", nodeId)
-                Log.d(TAG, "Selected node: $nodeId")
-
-                // 更新当前节点名称 (尝试从数据库获取或直接更新UI显示)
-                // 这里简单更新 currentNodeName，实际上 MainViewModel 会负责 UI 更新
-                // 也可以在这里查询数据库获取名称，但为了性能暂略
+                if (nodeId == currentNodeId) {
+                    commandClient?.selectOutbound("proxy", nodeId)
+                    Log.d(TAG, "Selected node in current config: $nodeId")
+                    return@launch
+                }
+                // 当前配置只包含启动时的节点，切换节点需要重启核心
+                val node = AppDatabase.getInstance(application).nodeDao().getNodeById(nodeId) ?: return@launch
+                val mode = SettingsRepository(application).proxyMode.first()
+                Log.d(TAG, "Restarting VPN with node: ${node.name}")
+                withContext(Dispatchers.Main) {
+                    ServiceManager.startVpn(application, node, mode)
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to select node", e)
                 RuntimeLog.error(TAG, "Failed to select outbound node", e)
@@ -751,10 +771,34 @@ class BoxVpnService : VpnService() {
     private suspend fun filterCoreCompatibleNodes(nodes: List<Node>, uploadMbps: Int, downloadMbps: Int): List<Node> {
         // 只做结构校验：原生 checkConfig 遇到个别节点会直接 abort 进程，
         // 真正不兼容的节点交给 startOrReloadService 报错后由 NodeStartupIsolation 剔除。
-        val result = NodeCompatibility.filterStructure(nodes, uploadMbps, downloadMbps)
+        val candidates = nodes.filter { it.autoTestStatus != "CORE_CRASH" }
+        val result = NodeCompatibility.filterStructure(candidates, uploadMbps, downloadMbps)
         result.rejected.forEach { recordIncompatibleNode(it) }
         RuntimeLog.info(TAG, "结构校验完成：可用 ${result.nodes.size}/${nodes.size}")
         return result.nodes
+    }
+
+    /** 记录“即将用某个节点启动核心”；若进程被核心 abort，下次启动可据此禁用该节点。 */
+    private fun markPendingStartNode(nodeId: String) {
+        // 必须同步落盘：核心 abort 时进程会立即退出，apply() 的异步写入可能丢失
+        runCatching { startGuardPrefs.edit().putString(KEY_PENDING_START_NODE, nodeId).commit() }
+    }
+
+    private fun clearPendingStartNode() {
+        runCatching { startGuardPrefs.edit().remove(KEY_PENDING_START_NODE).apply() }
+    }
+
+    /** 上一次启动没有走到成功回调就退出了，说明该节点会让核心崩溃，标记并跳过。 */
+    private suspend fun disableNodeFromCrashedStart() {
+        val pending = runCatching { startGuardPrefs.getString(KEY_PENDING_START_NODE, null) }.getOrNull()
+            ?: return
+        clearPendingStartNode()
+        runCatching {
+            val dao = AppDatabase.getInstance(application).nodeDao()
+            dao.updateLatency(pending, -1, false, System.currentTimeMillis())
+            dao.updateAutoTestStatus(pending, false, "CORE_CRASH", System.currentTimeMillis())
+        }
+        RuntimeLog.warn(TAG, "上次连接异常退出，已自动禁用节点 $pending")
     }
 
     private suspend fun recordIncompatibleNode(rejection: RejectedNode) {
@@ -793,8 +837,10 @@ class BoxVpnService : VpnService() {
             withContext(Dispatchers.Main) {
                 currentInternalSocksPort = internalSocksPort
                 currentNodeName = nodeName
+                currentNodeId = selectedNodeId
                 currentUsageSessionId = usageReporter.newSessionId()
                 isRunning = true
+                clearPendingStartNode()
                 ServiceManager.notifyStateChange()
             }
             usageReporter.flushAsync()
@@ -994,11 +1040,13 @@ class BoxVpnService : VpnService() {
                         }
 
                         RuleManager.ensureRuleSets(application)
-                    
-                        startWithNodeIsolation(allNodes, selectedNodeId, savedNodeName, internalSocksPort) { candidates ->
+
+                        val restartNode = allNodes.firstOrNull { it.id == selectedNodeId } ?: allNodes.first()
+                        markPendingStartNode(restartNode.id)
+                        startWithNodeIsolation(listOf(restartNode), restartNode.id, savedNodeName, internalSocksPort) { candidates ->
                             configGenerator.generateConfig(
                                 candidates,
-                                selectedNodeId,
+                                restartNode.id,
                                 proxyMode,
                                 bypassLan,
                                 ipv6Mode,
@@ -1241,6 +1289,7 @@ class BoxVpnService : VpnService() {
                 if (isStopping.get()) removeVpnNotification()
                 isStopping.set(false)
                 currentNodeName = null
+                currentNodeId = null
                 uploadSpeed = 0L
                 downloadSpeed = 0L
                 uploadTotal = 0L
