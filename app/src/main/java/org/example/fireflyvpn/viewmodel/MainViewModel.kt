@@ -1387,7 +1387,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (currentNodes.isEmpty()) return
         
         Log.d(tag, "Testing ${currentNodes.size} nodes")
+        RuntimeLog.info(tag, "TCPing 开始：${currentNodes.size} 个节点")
         withContext(Dispatchers.IO) { setupLibboxForConfigCheck() }
+        RuntimeLog.info(tag, "TCPing 核心初始化完成")
         
         // 统一使用 Socket 测试 (直接连接节点服务器测试可达性)
         // 即使 VPN 运行中也可以工作，因为测试的是节点服务器本身
@@ -1398,9 +1400,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             onProgress = onProgress
         )
         Log.d(tag, "Got ${results.size} test results")
+        RuntimeLog.info(tag, "TCPing 结果：${results.size} 个，开始写入数据库")
         
         // 更新数据库
         recordLatencyResults(results)
+        RuntimeLog.info(tag, "TCPing 写库完成")
         val skippedCount = results.count { it.configurationError != null }
         if (skippedCount > 0) _error.value = "已跳过 $skippedCount 个配置不兼容的节点，其余节点已完成 TCPing"
     }

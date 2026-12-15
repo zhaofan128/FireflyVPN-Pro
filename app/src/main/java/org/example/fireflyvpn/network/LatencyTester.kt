@@ -4,6 +4,7 @@ import android.util.Log
 import kotlinx.coroutines.*
 import org.example.fireflyvpn.data.model.Node
 import org.example.fireflyvpn.util.NodeCompatibility
+import org.example.fireflyvpn.util.RuntimeLog
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -79,7 +80,9 @@ class LatencyTester {
         onProgress: ((completed: Int, total: Int) -> Unit)? = null
     ): List<LatencyResult> = withContext(Dispatchers.IO) {
         Log.d(tag, "========== TCPing START: ${nodes.size} nodes ==========")
-        val rejected = NodeCompatibility.filter(nodes).rejected.associateBy { it.node.id }
+        RuntimeLog.info(tag, "TCPing 准备：${nodes.size} 个节点，开始结构校验")
+        val rejected = NodeCompatibility.filterStructure(nodes).rejected.associateBy { it.node.id }
+        RuntimeLog.info(tag, "TCPing 结构校验完成：兼容 ${nodes.size - rejected.size}，跳过 ${rejected.size}")
         
         val semaphore = kotlinx.coroutines.sync.Semaphore(concurrency.coerceAtLeast(1))
         val completedCount = java.util.concurrent.atomic.AtomicInteger(0)
@@ -103,6 +106,7 @@ class LatencyTester {
         
         val results = deferredResults.awaitAll()
         Log.d(tag, "========== TCPing END: ${results.size} results ==========")
+        RuntimeLog.info(tag, "TCPing 完成：${results.size} 个结果")
         results
     }
     
@@ -223,7 +227,9 @@ class LatencyTester {
         onProgress: ((completed: Int, total: Int) -> Unit)? = null
     ): List<LatencyResult> = withContext(Dispatchers.IO) {
         Log.d(tag, "========== URL Test START: ${nodes.size} nodes (port=$clashApiPort) ==========")
-        val rejected = NodeCompatibility.filter(nodes).rejected.associateBy { it.node.id }
+        RuntimeLog.info(tag, "URL Test 准备：${nodes.size} 个节点，开始结构校验")
+        val rejected = NodeCompatibility.filterStructure(nodes).rejected.associateBy { it.node.id }
+        RuntimeLog.info(tag, "URL Test 结构校验完成：跳过 ${rejected.size} 个节点")
         
         val semaphore = kotlinx.coroutines.sync.Semaphore(concurrency.coerceAtLeast(1))
         val completedCount = java.util.concurrent.atomic.AtomicInteger(0)
