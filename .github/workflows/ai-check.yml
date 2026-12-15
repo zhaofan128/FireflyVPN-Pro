@@ -2,6 +2,12 @@ name: AI Unlock Check
 
 on:
   workflow_dispatch:
+    inputs:
+      nodes_file:
+        description: "节点文件（.json 或每行一个链接的 .txt）"
+        required: false
+        default: "tools/nodes_raw.json"
+        type: string
 
 permissions:
   contents: read
@@ -22,6 +28,7 @@ jobs:
           tools/sing-box-1.14.9-linux-amd64/sing-box version
 
       - name: Fetch and parse sources
+        if: ${{ inputs.nodes_file == 'tools/nodes_raw.json' }}
         run: |
           set -euo pipefail
           rm -rf tools/sources && mkdir -p tools/sources
@@ -36,7 +43,7 @@ jobs:
         run: |
           set -euo pipefail
           ulimit -n 65535 || true
-          NODES_FILE=tools/nodes_raw.json OUT_FILE=tools/ai_results.json \
+          NODES_FILE="${{ inputs.nodes_file }}" OUT_FILE=tools/ai_results.json \
             WORKERS=32 TIMEOUT=8 python3 tools/test_ai_unlock.py
 
       - uses: actions/upload-artifact@v4

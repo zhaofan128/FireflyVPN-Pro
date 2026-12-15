@@ -29,7 +29,7 @@ OUT_FILE = os.environ.get("OUT_FILE", os.path.join(W, "ai_results.json"))
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 
 SERVICES = {
-    "chatgpt": "https://chatgpt.com/",
+    "chatgpt": "https://chatgpt.com/backend-api/me",
     "gemini": "https://gemini.google.com/app",
     "grok": "https://grok.com/",
     "google": "https://www.google.com/generate_204",
@@ -49,6 +49,16 @@ BLOCK_MARKERS = (
 
 
 def load_nodes():
+    if NODES_FILE.endswith(".txt") or (os.path.exists(NODES_FILE) and not NODES_FILE.endswith(".json")):
+        nodes = []
+        for line in open(NODES_FILE, encoding="utf-8"):
+            line = line.strip()
+            if not line:
+                continue
+            node = parse_nodes.parse_link(line)
+            if node:
+                nodes.append(node)
+        return nodes
     if os.path.exists(NODES_FILE):
         return json.load(open(NODES_FILE, encoding="utf-8"))
     nodes = []
@@ -129,13 +139,16 @@ def fetch(port, url):
 
 def check_service(port, name, url):
     status, body, final_url = fetch(port, url)
-    ok = False
-    if status in (200, 204):
-        ok = not any(marker in body for marker in BLOCK_MARKERS)
-        if name == "gemini" and ("/faq" in final_url or "unsupported" in final_url):
-            ok = False
-        if name == "google":
-            ok = status == 204
+    blocked = any(marker in body for marker in BLOCK_MARKERS)
+    if name == "chatgpt":
+        # 未登录访问 /backend-api/me 正常返回 401；被 Cloudflare/地区拦截则是 403
+        ok = status in (200, 401) and not blocked
+    elif name == "gemini":
+        ok = status == 200 and not blocked and "/faq" not in final_url and "unsupported" not in final_url
+    elif name == "google":
+        ok = status == 204
+    else:
+        ok = status in (200, 204) and not blocked
     return {"ok": ok, "status": status, "final": final_url}
 
 
