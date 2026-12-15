@@ -1,0 +1,50 @@
+name: AI Unlock Check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare sing-box
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/sb.tar.gz \
+            https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box-1.14.9-linux-amd64.tar.gz
+          tar xzf /tmp/sb.tar.gz -C tools
+          tools/sing-box-1.14.9-linux-amd64/sing-box version
+
+      - name: Fetch and parse sources
+        run: |
+          set -euo pipefail
+          rm -rf tools/sources && mkdir -p tools/sources
+          while IFS= read -r url; do
+            [ -z "$url" ] && continue
+            name=$(echo "$url" | sed 's|https://raw.githubusercontent.com/||; s|/|_|g')
+            curl -sL --max-time 60 -o "tools/sources/$name" "$url" || true
+          done < tools/sources.txt
+          python3 tools/parse_nodes.py
+
+      - name: Test AI services through every node
+        run: |
+          set -euo pipefail
+          ulimit -n 65535 || true
+          NODES_FILE=tools/nodes_raw.json OUT_FILE=tools/ai_results.json \
+            WORKERS=32 TIMEOUT=8 python3 tools/test_ai_unlock.py
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ai-unlock-results
+          path: |
+            tools/ai_results.json
+            tools/ai_nodes.txt
+            tools/ai_check.log
+          retention-days: 7
