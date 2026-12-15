@@ -13,13 +13,14 @@
 本仓库基于上游 [Iskongkongyo/FireflyVPN](https://github.com/Iskongkongyo/FireflyVPN) 修改，针对“显示已连接但实际不可用、频繁超时、可用节点少、美国节点慢”等问题做了如下优化：
 
 - **去除启动 10 秒广告**：`STARTUP_SPLASH_DURATION_SECONDS = 0`，启动后直接进入主界面。
-- **内置实测可用备用节点**：通过多轮真实代理延迟测试（sing-box + Clash API，双测速地址）筛选，按地区分为「日本专线」「亚洲优选」「欧美线路」「全部备用」四个内置分组，离线可用，不依赖原后端。
+- **内置实测可用备用节点**：通过多轮真实代理延迟测试（sing-box + Clash API，双测速地址）筛选，按用途分为「AI 专线」「日本专线」「亚洲优选」「欧美线路」「全部备用」五个内置分组，离线可用，不依赖原后端。
+- **AI 专线**：额外用真实 HTTP 请求逐个节点检测 ChatGPT（`/backend-api/me` 返回 401 视为可达）、Gemini、Grok，三项全部通过才进入该分组；并且只保留 443/2053/2083 等 TLS 端口，减少“海外能连、国内连不上”的情况。
 - **节点可远程热更新**：客户端刷新节点时优先拉取本仓库 `nodes/` 目录下的最新节点文件（GitHub Raw + 3 个 jsDelivr 镜像并发竞速），失败（或网络被墙）时自动回退到 APK 内置节点；远程文件为空或损坏时也回退内置节点，不会出现分组消失。
 - **节点每日自动实测**：`.github/workflows/refresh-nodes.yml` 每天北京时间 20:00 从 8 个公开订阅源采集 1000+ 节点，用 sing-box 逐个实测（三轮、双测速地址），只保留连续可用且配置合法的节点，自动按地区分组并提交回仓库。
 - **连接健康检查与自动故障切换**：VPN 建立后等待 6 秒待连接稳定再开始探测，每 8 秒检测一次；连续 3 次失败才判定异常，并将当前节点标记为不可用（冷却 3 分钟），自动切换到同分组内延迟最低的其他可用节点。自动切换限制为 15 秒内最多一次、5 分钟内最多 3 次，避免误判引发往返切换；重连异常会被捕获并提示，不会导致应用崩溃。
 - **测速与自动择优更可靠**：URL 测试超时放宽到 5 秒并重试 2 次，测速地址改为国内可达性更好的 `http://www.gstatic.com/generate_204`；`urltest` 自动择优间隔由 10 分钟缩短为 3 分钟，且切换时主动断开旧连接。
 - **刷新不再被失效后端拖死**：本地备用节点与在线目录并发加载并设置超时上限，原后端不可用时也能快速展示可用节点。
-- **包名与版本**：`applicationId` 改为 `com.zhaofan128.fireflyvpn`，当前版本 `3.2.3 (30)`。
+- **包名与版本**：`applicationId` 改为 `com.zhaofan128.fireflyvpn`，当前版本 `3.2.4 (31)`。
 - **v3.2.2 额外修复**：移除全部 Cloudflare Worker 中继 VMess 节点（共享出口 IP 易触发 Google/YouTube 风控与访问受限）；探测客户端复用避免线程泄漏；健康检查异常、重连异常全部捕获并写入运行日志，同时记录未捕获崩溃堆栈便于排查。
 - **本轮稳定性修复**：
   - 在线目录请求失败时不再把内置分组当作“已下线”清理，避免后端临时不可用导致节点成批消失；
@@ -31,7 +32,7 @@
 > 公共免费节点由第三方提供且多人共享出口 IP，存在隐私与账号风控风险。**请勿在连接公共节点时登录 Google/YouTube、银行、支付、社交主号等重要账号**。如遇账号访问受限提示，请立即断开 VPN，使用正常网络检查账号安全设置；本项目的内置节点仅用于临时、匿名访问。
 
 > [!NOTE]
-> 免费公共节点天然存在时效性。仓库内节点为最近一次实测存活结果（日本 12 个、亚洲 16 个、欧美 36 个、全部 60 个，已剔除 Cloudflare 中继节点），并由 GitHub Actions 每天自动重新采集实测后覆盖 `nodes/*.txt`。也可手动运行 `tools/` 下的脚本更新：`python3 tools/parse_nodes.py` → `NODES_FILE=tools/nodes_raw.json OUT_FILE=tools/results_working.json python3 tools/test_subset.py` → `python3 tools/build_public_nodes.py tools/results_working.json --install`。客户端刷新节点即可获取最新列表（需保持仓库名为 `FireflyVPN-Pro` 且默认分支为 `main`）。
+> 免费公共节点天然存在时效性。仓库内节点为最近一次实测存活结果（AI 专线 40、日本 2、亚洲 13、欧美 30、全部备用 50，均为 443/TLS 端口，已剔除 Cloudflare 中继节点），并由 GitHub Actions 每天自动重新采集实测后覆盖 `nodes/*.txt`。也可手动运行 `tools/` 下的脚本更新：`python3 tools/parse_nodes.py` → `NODES_FILE=tools/nodes_raw.json OUT_FILE=tools/results_working.json python3 tools/test_subset.py` → `python3 tools/build_public_nodes.py tools/results_working.json --install`。AI 解锁复测：`NODES_FILE=tools/ai_candidates.txt OUT_FILE=tools/ai_results.json python3 tools/test_ai_unlock.py` → `python3 tools/build_from_ai_results.py tools/ai_results.json --install`。客户端刷新节点即可获取最新列表（需保持仓库名为 `FireflyVPN-Pro` 且默认分支为 `main`）。
 
 <p align="center">
   <img src="https://img.shields.io/badge/Android-7.0%2B-3DDC84" alt="Android 7.0+">

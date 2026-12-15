@@ -20,6 +20,7 @@ import java.io.IOException
  * 客户端每次刷新节点时自动拉取最新版本（带短时内存缓存，失败立即回退本地 asset）。
  */
 object PublicNodeCatalog {
+    const val SOURCE_AI = "public-ai"
     const val SOURCE_JP = "public-jp"
     const val SOURCE_ASIA = "public-asia"
     const val SOURCE_US = "public-us"
@@ -31,10 +32,11 @@ object PublicNodeCatalog {
     private data class GroupSpec(val sourceId: String, val name: String, val assetName: String)
 
     private val groups = listOf(
-        GroupSpec(SOURCE_JP, "节点1 · 日本专线", "jp.txt"),
-        GroupSpec(SOURCE_ASIA, "节点2 · 亚洲优选", "asia.txt"),
-        GroupSpec(SOURCE_US, "节点3 · 欧美线路", "us.txt"),
-        GroupSpec(SOURCE_ALL, "节点4 · 全部备用", "all.txt")
+        GroupSpec(SOURCE_AI, "节点1 · AI 专线", "ai.txt"),
+        GroupSpec(SOURCE_JP, "节点2 · 日本专线", "jp.txt"),
+        GroupSpec(SOURCE_ASIA, "节点3 · 亚洲优选", "asia.txt"),
+        GroupSpec(SOURCE_US, "节点4 · 欧美线路", "us.txt"),
+        GroupSpec(SOURCE_ALL, "节点5 · 全部备用", "all.txt")
     )
 
     private val remoteBases = listOf(

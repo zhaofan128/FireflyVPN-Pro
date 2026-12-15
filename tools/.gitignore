@@ -7,3 +7,6 @@ test_run.log
 results_*.json
 out_nodes/
 __pycache__/
+ai_results.json
+ai_check.json
+ai_check.log

@@ -57,6 +57,7 @@ def load_nodes():
                 continue
             node = parse_nodes.parse_link(line)
             if node:
+                node["link"] = line
                 nodes.append(node)
         return nodes
     if os.path.exists(NODES_FILE):
