@@ -853,6 +853,9 @@ class BoxVpnService : VpnService() {
             }
         } finally {
             withContext(NonCancellable + Dispatchers.IO) {
+                // 正常失败（Java 异常）会走到这里，说明进程没崩，清掉崩溃标记；
+                // 只有原生 abort 时才会残留标记，供下次启动禁用该节点。
+                clearPendingStartNode()
                 rejected.forEach { recordIncompatibleNode(it) }
             }
         }
