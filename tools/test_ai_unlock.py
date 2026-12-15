@@ -117,7 +117,11 @@ def fetch(port, url):
             body = resp.read(60000).decode("utf-8", "ignore").lower()
             return resp.status, body, resp.geturl()
     except urllib.error.HTTPError as e:
-        body = e.read(60000).decode("utf-8", "ignore").lower()
+        # 403 页面可能很长或连接被中途断开，读取失败时按空内容处理
+        try:
+            body = e.read(20000).decode("utf-8", "ignore").lower()
+        except Exception:
+            body = ""
         return e.code, body, url
     except Exception as e:
         return 0, str(e).lower(), url
