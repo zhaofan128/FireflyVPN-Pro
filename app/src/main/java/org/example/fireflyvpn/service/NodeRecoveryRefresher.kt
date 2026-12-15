@@ -94,7 +94,7 @@ internal class NodeRecoveryRefresher(context: Context) {
         }
 
     fun validateNodeConfiguration(node: Node): Result<Unit> = runCatching {
-        NodeCompatibility.check(node)?.let { throw IOException(it.reason) }
+        NodeCompatibility.checkStructure(node)?.let { throw IOException(it.reason) }
         Unit
     }
 

@@ -339,7 +339,9 @@ class BoxVpnService : VpnService() {
 
                 // 启动或重载 sing-box 服务实例
                 val overrideOptions = io.nekohasekai.libbox.OverrideOptions()
+                RuntimeLog.info(TAG, "启动核心：配置 ${configContent.length} 字节")
                 commandServer?.startOrReloadService(configContent, overrideOptions)
+                RuntimeLog.info(TAG, "核心启动返回")
                 deleteLegacyConfigFile()
 
                 // 启动流量监控和组状态监控
@@ -747,8 +749,11 @@ class BoxVpnService : VpnService() {
     }
 
     private suspend fun filterCoreCompatibleNodes(nodes: List<Node>, uploadMbps: Int, downloadMbps: Int): List<Node> {
-        val result = NodeCompatibility.filter(nodes, uploadMbps, downloadMbps)
+        // 只做结构校验：原生 checkConfig 遇到个别节点会直接 abort 进程，
+        // 真正不兼容的节点交给 startOrReloadService 报错后由 NodeStartupIsolation 剔除。
+        val result = NodeCompatibility.filterStructure(nodes, uploadMbps, downloadMbps)
         result.rejected.forEach { recordIncompatibleNode(it) }
+        RuntimeLog.info(TAG, "结构校验完成：可用 ${result.nodes.size}/${nodes.size}")
         return result.nodes
     }
 
@@ -771,7 +776,6 @@ class BoxVpnService : VpnService() {
         try {
             val startedNodes = NodeStartupIsolation.start(nodes, selectedNodeId, buildConfig,
                 start = { config ->
-                    Libbox.checkConfig(config)
                     deleteLegacyConfigFile()
                     initializeLibbox(config)
                 },

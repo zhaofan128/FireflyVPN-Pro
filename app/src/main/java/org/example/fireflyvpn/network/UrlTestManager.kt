@@ -82,7 +82,7 @@ object UrlTestManager {
                 tempPath = context.cacheDir.absolutePath
             }
             Libbox.setup(options)
-            val compatible = NodeCompatibility.filter(nodes)
+            val compatible = NodeCompatibility.filterStructure(nodes)
             rejected += compatible.rejected
             if (compatible.nodes.isEmpty()) return UrlTestStartResult(false, emptyList(), rejected)
             
@@ -113,7 +113,6 @@ object UrlTestManager {
                     configGenerator.generateUrlTestConfig(candidates, CLASH_API_PORT, activeInterface, logFile.absolutePath)
                 },
                 start = { configContent ->
-                    Libbox.checkConfig(configContent)
                     commandServer = Libbox.newCommandServer(serverHandler, platformInterface)
                     commandServer?.start()
                     commandServer?.startOrReloadService(configContent, io.nekohasekai.libbox.OverrideOptions())

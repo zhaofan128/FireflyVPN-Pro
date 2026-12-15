@@ -2142,7 +2142,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun isNodeCoreConfigCompatible(node: Node): Boolean {
-        return NodeCompatibility.check(node) == null
+        return NodeCompatibility.checkStructure(node) == null
     }
     
     /**

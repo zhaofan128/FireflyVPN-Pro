@@ -49,7 +49,6 @@ object UnlockTestManager {
                 }
 
                 val config = SingBoxConfigGenerator().generateTestConfig(node, socksPort)
-                Libbox.checkConfig(config)
                 val serverHandler = object : io.nekohasekai.libbox.CommandServerHandler {
                     override fun serviceStop() {}
                     override fun serviceReload() {}

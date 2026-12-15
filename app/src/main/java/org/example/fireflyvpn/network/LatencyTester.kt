@@ -115,7 +115,7 @@ class LatencyTester {
         node: Node,
         timeoutMs: Long = org.example.fireflyvpn.AppConfig.TCPING_TEST_TIMEOUT
     ): LatencyResult = withContext(Dispatchers.IO) {
-        val failure = NodeCompatibility.check(node)
+        val failure = NodeCompatibility.checkStructure(node)
         if (failure == null) testNodeSimple(node, timeoutMs)
         else LatencyResult(node.id, -1, false, failure.reason)
     }
