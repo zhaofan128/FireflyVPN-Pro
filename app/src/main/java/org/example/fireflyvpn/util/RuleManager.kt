@@ -29,6 +29,14 @@ object RuleManager {
     private const val RULE_SET_DIRECTORY = "rule-sets"
     private const val LEGACY_DIRECTORY = "sing-box"
     private const val MIN_RULE_BYTES = 8L
+
+    // 规则集热更新上限（现网最大约 1.7 MiB，留足余量）。
+    // 未完成（标注）：上游未提供哈希清单/签名，ManagedRule 也无
+    // expectedSha256 字段，故只能做 HTTPS + SRS 结构校验，无法做
+    // 内容完整性验签；镜像被攻破时仍可能下发结构合法的恶意规则。
+    private const val MAX_RULE_DOWNLOAD_BYTES = 16L * 1024 * 1024
+    private const val MAX_RULE_DECOMPRESSED_BYTES = 64L * 1024 * 1024
+    private const val MAX_RULE_REDIRECTS = 5
     private val fileLock = ReentrantLock()
     private val validatedFiles = mutableMapOf<File, FileVersion>()
 
@@ -52,23 +60,53 @@ object RuleManager {
         check(isDirectory) { "Unable to create rule-set directory" }
     }
 
-    /** 确保离线规则始终可用；旧版本文件会优先迁移，再回退到 APK assets。 */
-    suspend fun ensureRuleSets(context: Context) = withContext(Dispatchers.IO) {
-        val directory = ensureRuleDirectory(context)
+    /**
+     * 确保离线规则可用；旧版本文件会优先迁移，再回退到 APK assets。
+     *
+     * 逐项处理、永不抛错：某个规则集损坏且无法修复（或被用户禁用、当前模式
+     * 根本不用）时只跳过该项并记录日志，不能因为一个广告规则文件坏了就
+     * 阻断整个 VPN 连接。返回修复后实际可用的规则 ID 集合，调用方生成
+     * 配置时应据此只引用可用规则集（见 usableRuleIds）。
+     */
+    suspend fun ensureRuleSets(context: Context): Set<String> = withContext(Dispatchers.IO) {
+        val available = mutableSetOf<String>()
+        val directory = runCatching { ensureRuleDirectory(context) }
+            .onFailure { Log.e(TAG, "Rule-set directory unavailable; skipping all rule sets", it) }
+            .getOrNull() ?: return@withContext available
 
         fileLock.withLock {
             RuleRegistry.fileRules.forEach { rule ->
-                val fileName = requireNotNull(rule.fileName)
-                val target = File(directory, fileName)
-                if (isUsableRuleFile(target)) return@forEach
-
-                val legacy = File(File(context.filesDir, LEGACY_DIRECTORY), fileName)
-                val migrated = hasRuleHeader(legacy) && copyFileAtomically(legacy, target)
-                check(migrated || copyAssetAtomically(context, fileName, target)) {
-                    "Missing required rule set: $fileName"
+                val fileName = rule.fileName ?: return@forEach
+                runCatching {
+                    val target = File(directory, fileName)
+                    if (isUsableRuleFile(target)) {
+                        available += rule.id
+                        return@runCatching
+                    }
+                    val legacy = File(File(context.filesDir, LEGACY_DIRECTORY), fileName)
+                    val migrated = hasRuleHeader(legacy) && copyFileAtomically(legacy, target)
+                    if (migrated || copyAssetAtomically(context, fileName, target)) {
+                        if (isUsableRuleFile(target)) {
+                            available += rule.id
+                        } else {
+                            Log.w(TAG, "Rule set $fileName still unusable after restore; skipping it")
+                        }
+                    } else {
+                        Log.w(TAG, "Rule set $fileName missing/corrupt and could not be restored; skipping it")
+                    }
+                }.onFailure {
+                    Log.w(TAG, "Failed to ensure rule set $fileName; skipping it", it)
                 }
             }
         }
+        available
+    }
+
+    /** 当前磁盘上实际可用的文件规则 ID（供配置生成过滤掉损坏/缺失的规则集）。 */
+    fun usableRuleIds(context: Context): Set<String> = fileLock.withLock {
+        RuleRegistry.fileRules
+            .filter { rule -> ruleFile(context, rule)?.let(::isUsableRuleFile) == true }
+            .mapTo(mutableSetOf()) { it.id }
     }
 
     /** 保留原有启动更新行为，但只更新两项系统规则，避免启动时下载大型广告规则。 */
@@ -138,13 +176,23 @@ object RuleManager {
     }
 
     private fun checkRuleFile(file: File) {
+        check(file.length() <= MAX_RULE_DOWNLOAD_BYTES) { "Rule set file too large" }
         check(hasRuleHeader(file)) { "Invalid SRS header" }
         file.inputStream().buffered().use { input ->
             check(input.skip(4) == 4L) { "Incomplete SRS header" }
             // Consume the zlib footer so a truncated stream or bad checksum also fails validation.
             InflaterInputStream(input).use { payload ->
                 val buffer = ByteArray(16 * 1024)
-                while (payload.read(buffer) != -1) Unit
+                var decompressed = 0L
+                while (true) {
+                    val count = payload.read(buffer)
+                    if (count == -1) break
+                    decompressed += count
+                    // 防解压炸弹：结构合法但膨胀巨大的 SRS 直接拒绝。
+                    check(decompressed <= MAX_RULE_DECOMPRESSED_BYTES) {
+                        "Rule set decompressed size exceeds limit"
+                    }
+                }
             }
         }
 
@@ -191,26 +239,55 @@ object RuleManager {
     }.onFailure { Log.e(TAG, "Failed to update ${rule.fileName}; current file is unchanged", it) }
 
     private fun download(url: String, target: File) {
-        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15_000
-            readTimeout = 45_000
-            requestMethod = "GET"
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", AppConfig.HTTP_USER_AGENT)
-        }
-        try {
-            connection.connect()
-            check(connection.responseCode == HttpURLConnection.HTTP_OK) {
-                "HTTP ${connection.responseCode}"
+        var current = URL(url)
+        var redirects = 0
+        while (true) {
+            // 强制 HTTPS，且每一跳重定向都重新校验，防降级到 HTTP。
+            check(current.protocol.equals("https", ignoreCase = true)) {
+                "Rule update URL must use HTTPS: ${current.protocol}"
             }
-            connection.inputStream.use { input ->
-                FileOutputStream(target).use { output ->
-                    input.copyTo(output, bufferSize = 64 * 1024)
-                    output.fd.sync()
+            val connection = (current.openConnection() as HttpURLConnection).apply {
+                connectTimeout = 15_000
+                readTimeout = 45_000
+                requestMethod = "GET"
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", AppConfig.HTTP_USER_AGENT)
+            }
+            try {
+                connection.connect()
+                val code = connection.responseCode
+                if (code in 301..308) {
+                    check(++redirects <= MAX_RULE_REDIRECTS) { "Too many rule redirects" }
+                    val location = connection.getHeaderField("Location")
+                        ?: error("Rule redirect without Location")
+                    current = URL(current, location)
+                    continue
                 }
+                check(code == HttpURLConnection.HTTP_OK) { "HTTP $code" }
+                val declared = connection.contentLengthLong
+                check(declared < 0 || declared <= MAX_RULE_DOWNLOAD_BYTES) {
+                    "Rule set download too large: $declared"
+                }
+                connection.inputStream.use { input ->
+                    FileOutputStream(target).use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        var total = 0L
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count == -1) break
+                            total += count
+                            check(total <= MAX_RULE_DOWNLOAD_BYTES) {
+                                "Rule set download exceeds limit"
+                            }
+                            output.write(buffer, 0, count)
+                        }
+                        output.fd.sync()
+                    }
+                }
+                return
+            } finally {
+                connection.disconnect()
             }
-        } finally {
-            connection.disconnect()
         }
     }
 

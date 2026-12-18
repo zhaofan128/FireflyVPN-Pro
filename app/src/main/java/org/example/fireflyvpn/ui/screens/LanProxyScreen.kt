@@ -78,7 +78,6 @@ fun LanProxyScreen(
     val enabled by viewModel.lanProxyEnabled.collectAsState()
     val autoPort by viewModel.lanProxyAutoPort.collectAsState()
     val port by viewModel.lanProxyPort.collectAsState()
-    val authEnabled by viewModel.lanProxyAuthEnabled.collectAsState()
     val username by viewModel.lanProxyUsername.collectAsState()
     val password by viewModel.lanProxyPassword.collectAsState()
     val vpnState by viewModel.vpnState.collectAsState()
@@ -86,7 +85,6 @@ fun LanProxyScreen(
     var enabledDraft by remember { mutableStateOf(enabled) }
     var autoPortDraft by remember { mutableStateOf(autoPort) }
     var portInput by remember { mutableStateOf(port.toString()) }
-    var authEnabledDraft by remember { mutableStateOf(authEnabled) }
     var usernameInput by remember { mutableStateOf(username) }
     var passwordInput by remember { mutableStateOf(password) }
     var refreshTick by remember { mutableIntStateOf(0) }
@@ -94,11 +92,10 @@ fun LanProxyScreen(
         mutableStateOf(isIgnoringBatteryOptimizations(context))
     }
 
-    LaunchedEffect(enabled, autoPort, port, authEnabled, username, password) {
+    LaunchedEffect(enabled, autoPort, port, username, password) {
         enabledDraft = enabled
         autoPortDraft = autoPort
         portInput = port.toString()
-        authEnabledDraft = authEnabled
         usernameInput = username
         passwordInput = password
     }
@@ -136,7 +133,7 @@ fun LanProxyScreen(
                         enabled = enabledDraft,
                         autoPort = autoPortDraft,
                         port = savedPort,
-                        authEnabled = authEnabledDraft,
+                        authEnabled = true,
                         username = usernameInput,
                         password = passwordInput
                     )
@@ -310,17 +307,18 @@ fun LanProxyScreen(
 
             LanProxySection(
                 title = "认证",
-                description = "部分浏览器不支持代理认证弹窗。开启后请使用可预设凭据的客户端；一般建议关闭。"
+                description = "局域网代理强制鉴权，防止同网设备未授权使用。密码至少 12 位，留空或过弱保存时自动生成强随机密码；请使用可预设凭据的客户端。"
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("启用用户名和密码", color = MaterialTheme.colorScheme.onSurface)
+                    Text("启用用户名和密码（强制）", color = MaterialTheme.colorScheme.onSurface)
                     Switch(
-                        checked = authEnabledDraft,
-                        onCheckedChange = { authEnabledDraft = it },
+                        checked = true,
+                        onCheckedChange = null,
+                        enabled = false,
                         colors = visibleSwitchColors()
                     )
                 }
@@ -330,7 +328,7 @@ fun LanProxyScreen(
                     label = { Text("用户名") },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
-                    enabled = authEnabledDraft
+                    enabled = true
                 )
                 OutlinedTextField(
                     value = passwordInput,
@@ -338,7 +336,7 @@ fun LanProxyScreen(
                     label = { Text("密码") },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
-                    enabled = authEnabledDraft,
+                    enabled = true,
                     visualTransformation = PasswordVisualTransformation()
                 )
                 Button(
@@ -348,12 +346,12 @@ fun LanProxyScreen(
                         val socksAddr = lanEndpoints.firstOrNull { it.protocol == "SOCKS5" }?.address
                             ?: "手机局域网IP:$savedSocksPort"
                         val user = usernameInput.ifBlank { "firefly" }
-                        val pass = passwordInput.ifBlank { "firefly" }
+                        val pass = passwordInput
 
-                        val text = if (authEnabledDraft) {
+                        val text = if (pass.isNotBlank()) {
                             "用户名: $user\n密码: $pass\nHTTP代理: http://$user:$pass@$httpAddr\nSOCKS5代理: socks5://$user:$pass@$socksAddr 或 socks5h://$user:$pass@$socksAddr"
                         } else {
-                            "HTTP代理: http://$httpAddr\nSOCKS5代理: socks5://$socksAddr 或 socks5h://$socksAddr"
+                            "请先保存设置生成密码，再复制连接信息"
                         }
                         copyText(context, text)
                         Toast.makeText(context, "连接信息已复制", Toast.LENGTH_SHORT).show()

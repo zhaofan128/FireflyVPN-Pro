@@ -6,7 +6,11 @@ import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import org.example.fireflyvpn.util.LanProxyConfig
+import org.example.fireflyvpn.util.crypto.KeystoreAesStorage
+import java.security.SecureRandom
 import org.json.JSONArray
 import org.json.JSONObject
 import org.example.fireflyvpn.data.model.AppThemeMode
@@ -46,6 +50,8 @@ class SettingsRepository(private val context: Context) {
         private val IGNORED_UPDATE_VERSION_CODE = intPreferencesKey("ignored_update_version_code")
         private val AUTO_CONNECT = booleanPreferencesKey("auto_connect")
         private val USER_AGREEMENT_ACCEPTED = booleanPreferencesKey("user_agreement_accepted")
+        private val PUBLIC_NODE_RISK_ACKNOWLEDGED = booleanPreferencesKey("public_node_risk_acknowledged")
+        private val USAGE_REPORT_ENABLED = booleanPreferencesKey("usage_report_enabled")
         
         // 分应用代理设置
         private val PER_APP_PROXY_ENABLED = booleanPreferencesKey("per_app_proxy_enabled")
@@ -116,6 +122,7 @@ class SettingsRepository(private val context: Context) {
         private val LAN_PROXY_PORT = intPreferencesKey("lan_proxy_port")
         private val LAN_PROXY_AUTH_ENABLED = booleanPreferencesKey("lan_proxy_auth_enabled")
         private val LAN_PROXY_USERNAME = stringPreferencesKey("lan_proxy_username")
+        private const val LAN_PASSWORD_KEY = "lan_proxy_password_encrypted"
         private val LAN_PROXY_PASSWORD = stringPreferencesKey("lan_proxy_password")
     }
     
@@ -319,6 +326,28 @@ class SettingsRepository(private val context: Context) {
             preferences[USER_AGREEMENT_ACCEPTED] = accepted
         }
     }
+
+    /** 首次连接内置/公共节点前的风险确认（确认后不再重复弹窗）。 */
+    val publicNodeRiskAcknowledged: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[PUBLIC_NODE_RISK_ACKNOWLEDGED] ?: false
+    }
+
+    suspend fun setPublicNodeRiskAcknowledged(acknowledged: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[PUBLIC_NODE_RISK_ACKNOWLEDGED] = acknowledged
+        }
+    }
+
+    /** 用量上报开关：默认关闭，用户在设置中主动开启后才上报会话流量。 */
+    val usageReportEnabled: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[USAGE_REPORT_ENABLED] ?: false
+    }
+
+    suspend fun setUsageReportEnabled(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[USAGE_REPORT_ENABLED] = enabled
+        }
+    }
     
     // 分应用代理设置方法
     suspend fun setPerAppProxyEnabled(enabled: Boolean) {
@@ -407,13 +436,12 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
-    val lanProxyAuthEnabled: Flow<Boolean> = context.dataStore.data.map { preferences ->
-        preferences[LAN_PROXY_AUTH_ENABLED] ?: false
-    }
+    // 局域网代理鉴权强制开启（监听 0.0.0.0），旧的关闭设置不再生效。
+    val lanProxyAuthEnabled: Flow<Boolean> = context.dataStore.data.map { true }
 
     suspend fun setLanProxyAuthEnabled(enabled: Boolean) {
         context.dataStore.edit { preferences ->
-            preferences[LAN_PROXY_AUTH_ENABLED] = enabled
+            preferences[LAN_PROXY_AUTH_ENABLED] = true
         }
     }
 
@@ -427,13 +455,75 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
+    // 密码以 Android Keystore AES-GCM 加密存储，不再明文进 DataStore；
+    // DataStore 里的旧明文仅作一次性迁移来源，迁移后删除。
+    private val lanPasswordStorage by lazy {
+        KeystoreAesStorage(
+            context = context,
+            preferencesName = "firefly_lan_proxy",
+            keyAlias = "fireflyvpn_lan_proxy_wrap"
+        )
+    }
+
     val lanProxyPassword: Flow<String> = context.dataStore.data.map { preferences ->
-        preferences[LAN_PROXY_PASSWORD]?.takeIf { it.isNotBlank() } ?: "firefly"
+        readEncryptedLanPassword()
+            ?: preferences[LAN_PROXY_PASSWORD]?.takeIf { LanProxyConfig.isStrongPassword(it) }
+            ?: ""
     }
 
     suspend fun setLanProxyPassword(password: String) {
+        val trimmed = password.trim()
+        // 弱/空密码不落盘，自动换成强随机密码（保存后 UI 会回显新值）。
+        val effective = if (LanProxyConfig.isStrongPassword(trimmed)) trimmed
+            else generateLanProxyPassword()
+        lanPasswordStorage.put(LAN_PASSWORD_KEY, effective.toByteArray(Charsets.UTF_8))
         context.dataStore.edit { preferences ->
-            preferences[LAN_PROXY_PASSWORD] = password.trim().ifBlank { "firefly" }
+            preferences.remove(LAN_PROXY_PASSWORD)
+            preferences[LAN_PROXY_AUTH_ENABLED] = true
+        }
+    }
+
+    /**
+     * 返回可用的强密码：已有加密密码直接用；旧明文强密码迁移到加密
+     * 存储；缺失/弱口令（如旧默认 "firefly"）生成强随机密码。
+     * 局域网代理开启路径必须走这里，绝不回退弱口令。
+     */
+    suspend fun ensureLanProxyPassword(): String {
+        readEncryptedLanPassword()?.let { encrypted ->
+            if (LanProxyConfig.isStrongPassword(encrypted)) {
+                purgeLegacyLanPassword()
+                return encrypted
+            }
+        }
+        val legacy = context.dataStore.data.first()[LAN_PROXY_PASSWORD]
+        val effective = if (legacy != null && LanProxyConfig.isStrongPassword(legacy)) {
+            legacy
+        } else {
+            generateLanProxyPassword()
+        }
+        lanPasswordStorage.put(LAN_PASSWORD_KEY, effective.toByteArray(Charsets.UTF_8))
+        purgeLegacyLanPassword()
+        return effective
+    }
+
+    private fun readEncryptedLanPassword(): String? =
+        lanPasswordStorage.get(LAN_PASSWORD_KEY)?.toString(Charsets.UTF_8)
+            ?.takeIf { it.isNotBlank() }
+
+    private suspend fun purgeLegacyLanPassword() {
+        context.dataStore.edit { preferences ->
+            if (preferences.contains(LAN_PROXY_PASSWORD)) {
+                preferences.remove(LAN_PROXY_PASSWORD)
+            }
+            preferences[LAN_PROXY_AUTH_ENABLED] = true
+        }
+    }
+
+    private fun generateLanProxyPassword(): String {
+        val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789"
+        val random = SecureRandom()
+        return buildString(16) {
+            repeat(16) { append(alphabet[random.nextInt(alphabet.length)]) }
         }
     }
 
@@ -790,7 +880,7 @@ class SettingsRepository(private val context: Context) {
     }
 
     val blockQuicEnabled: Flow<Boolean> = context.dataStore.data.map { preferences ->
-        preferences[BLOCK_QUIC_ENABLED] ?: false
+        preferences[BLOCK_QUIC_ENABLED] ?: true // 默认拦截 QUIC，防绕过分流/嗅探；规则页可关
     }
 
     val ruleRoutingOptions: Flow<RuleRoutingOptions> = combine(

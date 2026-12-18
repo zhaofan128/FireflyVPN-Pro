@@ -485,7 +485,8 @@ private data class NodeListPage(
     val label: String,
     val hasUnreadNodes: Boolean,
     val isBasic: Boolean,
-    val canShareNodes: Boolean
+    val canShareNodes: Boolean,
+    val isBuiltIn: Boolean = false
 )
 
 private class GroupTabClick(val groupId: String) {
@@ -524,7 +525,8 @@ private fun NodeListContent(
                 label = it.name,
                 hasUnreadNodes = it.hasUnreadNodes,
                 isBasic = it.isBasic,
-                canShareNodes = !it.isFavorites && !it.isBuiltIn
+                canShareNodes = !it.isFavorites && !it.isBuiltIn,
+                isBuiltIn = it.isBuiltIn
             )
         }
     }
@@ -616,6 +618,17 @@ private fun NodeListContent(
             onTabClick = { groupTabClick = GroupTabClick(it) }
         )
         Spacer(modifier = Modifier.height(12.dp))
+
+        // 公共/内置分组风险徽标说明（最小 UI：当前分组为内置时显示一行提示）
+        if (pages.getOrNull(pagerState.currentPage)?.isBuiltIn == true) {
+            Text(
+                text = "⚠ 公共节点：第三方提供，运营者可能看到流量元数据，" +
+                    "请勿登录重要账号或传输敏感信息。",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+            )
+        }
 
         if (showSearch) {
             OutlinedTextField(

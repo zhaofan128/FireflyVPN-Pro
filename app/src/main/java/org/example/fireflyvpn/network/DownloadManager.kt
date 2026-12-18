@@ -1,6 +1,7 @@
 package org.example.fireflyvpn.network
 
 import android.content.Context
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.SystemClock
@@ -17,6 +18,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.OkHttpClient
+import org.example.fireflyvpn.BuildConfig
 import org.example.fireflyvpn.data.model.UpdateInfo
 import java.io.DataInputStream
 import java.io.File
@@ -44,7 +46,12 @@ data class DownloadState(
 object DownloadManager {
     private const val TAG = "DownloadManager"
     private const val ZIP_LOCAL_HEADER = 0x504B0304
-    private val client = NetworkClient.withUserAgent(OkHttpClient.Builder()).build()
+
+    /** 更新包大小上限（现网 APK 约百 MB 量级，留足余量防磁盘填满）。 */
+    const val MAX_APK_BYTES: Long = 512L * 1024 * 1024
+    private val client = NetworkClient.withUserAgent(OkHttpClient.Builder())
+        .followSslRedirects(false)
+        .build()
     private val downloadLock = Mutex()
     private val stateLock = Any()
 
@@ -76,6 +83,7 @@ object DownloadManager {
         }
 
         try {
+            requireHttpsUpdateUrl(update.downloadUrl)
             if (!isValidApk(context, finalFile, update.versionCode.toLong())) {
                 if (finalFile.isFile) finalFile.delete()
                 val transfer = ApkDownloadTransfer { request ->
@@ -119,7 +127,7 @@ object DownloadManager {
 
                 if (!isValidApk(context, partial, update.versionCode.toLong())) {
                     ApkDownloadTransfer.discardPartial(partial)
-                    throw IOException("安装包损坏或与当前更新版本不符，请重新下载")
+                    throw IOException("安装包损坏、签名与当前应用不一致或与更新版本不符，请重新下载")
                 }
 
                 coroutineContext.ensureActive()
@@ -199,8 +207,27 @@ object DownloadManager {
         return File(context.externalCacheDir ?: context.cacheDir, "update_$version.apk")
     }
 
+    /**
+     * 更新地址强制 HTTPS（防中间人替换安装包）；仅 DEBUG 构建允许
+     * 本机回环 HTTP 供本地联调，正式包无此例外。重定向降级由
+     * followSslRedirects(false) 拦截。下载后仍须验签（见 isValidApk），
+     * HTTPS 与签名校验缺一不可：前者防传输篡改，后者防服务器/镜像
+     * 本身被攻破时下发他人签名的包。
+     */
+    internal fun requireHttpsUpdateUrl(url: String) {
+        val uri = android.net.Uri.parse(url)
+        val isHttps = uri.scheme.equals("https", ignoreCase = true)
+        val isDebugLoopback = BuildConfig.DEBUG &&
+            uri.scheme.equals("http", ignoreCase = true) &&
+            (uri.host == "127.0.0.1" || uri.host.equals("localhost", ignoreCase = true))
+        if (!isHttps && !isDebugLoopback) {
+            throw IOException("更新地址必须使用 HTTPS，已拒绝下载")
+        }
+        if (uri.host.isNullOrBlank()) throw IOException("更新地址无效")
+    }
+
     internal fun isValidApk(context: Context, file: File, versionCode: Long): Boolean {
-        if (!file.isFile) return false
+        if (!file.isFile || file.length() !in 1..MAX_APK_BYTES) return false
         return runCatching {
             if (DataInputStream(file.inputStream()).use { it.readInt() } != ZIP_LOCAL_HEADER) return false
             @Suppress("DEPRECATION")
@@ -210,8 +237,35 @@ object DownloadManager {
                 PackageManager.GET_SIGNATURES
             }
             val archive = context.packageManager.getPackageArchiveInfo(file.absolutePath, flags) ?: return false
-            archive.packageName == context.packageName && PackageInfoCompat.getLongVersionCode(archive) == versionCode
+            if (archive.packageName != context.packageName ||
+                PackageInfoCompat.getLongVersionCode(archive) != versionCode
+            ) return false
+            // 签名证书必须与当前应用一致（含密钥轮换历史），否则不提示安装。
+            val current = context.packageManager.getPackageInfo(context.packageName, flags)
+            val archiveDigests = signingCertDigests(archive)
+            val currentDigests = signingCertDigests(current)
+            archiveDigests.isNotEmpty() && currentDigests.containsAll(archiveDigests)
         }.getOrDefault(false)
+    }
+
+    private fun signingCertDigests(info: PackageInfo): Set<String> {
+        val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val signingInfo = info.signingInfo ?: return emptySet()
+            buildList {
+                addAll(signingInfo.apkContentsSigners.orEmpty())
+                if (!signingInfo.hasMultipleSigners()) {
+                    addAll(signingInfo.pastSigningCertificates.orEmpty())
+                }
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            info.signatures?.toList().orEmpty()
+        }
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        return signatures.map { signature ->
+            digest.digest(signature.toByteArray())
+                .joinToString("") { "%02x".format(it) }
+        }.toSet()
     }
 
     private fun complete(file: File) {

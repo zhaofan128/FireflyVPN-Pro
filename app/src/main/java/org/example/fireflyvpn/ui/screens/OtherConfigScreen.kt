@@ -74,6 +74,7 @@ fun OtherConfigScreen(
     val rememberLastSelectedNodeEnabled by viewModel.rememberLastSelectedNodeEnabled.collectAsState()
     val appThemeMode by viewModel.appThemeMode.collectAsState()
     val bypassLan by viewModel.bypassLan.collectAsState()
+    val usageReportEnabled by viewModel.usageReportEnabled.collectAsState()
     val ipv6RoutingMode by viewModel.ipv6RoutingMode.collectAsState()
     val tunStackMode by viewModel.tunStackMode.collectAsState()
 
@@ -259,6 +260,16 @@ fun OtherConfigScreen(
                     subtitle = enabledLabel(bypassLan),
                     checked = bypassLan,
                     onCheckedChange = viewModel::setBypassLan
+                )
+                ConfigToggleItem(
+                    title = "用量上报",
+                    subtitle = if (usageReportEnabled) {
+                        "当前：已开启 · 向服务端上报每次会话的上下行流量总量"
+                    } else {
+                        "当前：已关闭（默认）· 不上报任何用量数据"
+                    },
+                    checked = usageReportEnabled,
+                    onCheckedChange = viewModel::setUsageReportEnabled
                 )
             }
 

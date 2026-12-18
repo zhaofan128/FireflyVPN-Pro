@@ -55,5 +55,5 @@ data class ManagedRuleState(
 data class RuleRoutingOptions(
     val antiAdEnabled: Boolean = true,
     val adRulesEnabled: Boolean = false,
-    val blockQuicEnabled: Boolean = false
+    val blockQuicEnabled: Boolean = true
 )

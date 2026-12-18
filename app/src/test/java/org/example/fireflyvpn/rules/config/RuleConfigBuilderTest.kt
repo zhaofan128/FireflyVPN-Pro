@@ -90,4 +90,28 @@ class RuleConfigBuilderTest {
             assertEquals(referencedTags.toSet(), declaredTags.toSet())
         }
     }
+
+    @Test
+    fun `unusable rule sets are neither declared nor referenced`() {
+        val options = RuleRoutingOptions(
+            antiAdEnabled = true,
+            adRulesEnabled = true,
+            blockQuicEnabled = true
+        )
+        // 模拟 anti-ad 与 geoip-cn 文件损坏被跳过：只剩 geosite-cn 可用。
+        val usable = setOf(RuleRegistry.GEOSITE_CN_ID)
+        val declaredTags = RuleConfigBuilder.declarations(ProxyMode.SMART, options, usable)
+            .map { it.asJsonObject["tag"].asString }
+        assertEquals(listOf(RuleRegistry.GEOSITE_CN_ID), declaredTags)
+
+        val blocking = RuleConfigBuilder.blockingRules(options, usable)
+        assertFalse(blocking.any { it.asJsonObject.has("rule_set") })
+        // QUIC 拦截不依赖规则集文件，不受可用性过滤影响。
+        assertTrue(blocking.any { it.asJsonObject["port"]?.asInt == 443 })
+
+        assertEquals(
+            emptyList<String>(),
+            RuleConfigBuilder.activeRuleSetIds(ProxyMode.SMART, options, emptySet())
+        )
+    }
 }

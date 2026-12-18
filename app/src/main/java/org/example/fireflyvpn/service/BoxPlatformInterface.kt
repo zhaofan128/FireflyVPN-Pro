@@ -71,42 +71,87 @@ class BoxPlatformInterface(
             }
             
             override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-                if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return
-                
+                if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
+                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                ) {
+                    availableNetworks.remove(network)
+                    evaluateBestNetwork()
+                    return
+                }
+
                 availableNetworks[network] = capabilities
                 evaluateBestNetwork()
             }
         }
         
         networkCallback = callback
-        
+
         val request = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
-        
+
         try {
             connectivityManager.registerNetworkCallback(request, callback)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to register network callback", e)
+        }
+
+        // 同步播种当前已有的底层网络：回调的 onAvailable 是异步投递的，
+        // 核心启动若抢在回调之前，默认接口为空，节点连接可能全部超时
+        // （移动数据下尤为明显）。播种后立即评估一次，回调随后只做增量更新。
+        try {
+            @Suppress("DEPRECATION")
+            for (network in connectivityManager.allNetworks) {
+                val caps = connectivityManager.getNetworkCapabilities(network) ?: continue
+                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                ) {
+                    continue
+                }
+                availableNetworks[network] = caps
+            }
+            evaluateBestNetwork()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to seed underlying networks", e)
         }
     }
     
     private fun evaluateBestNetwork() {
         var bestNetwork: Network? = null
         var bestCaps: NetworkCapabilities? = null
-        var bestScore = -1
-        
-        // 优先级: Ethernet (3) > WiFi (2) > Cellular (1)
+        var bestScore = Int.MIN_VALUE
+
+        // 评分：VALIDATED 绝对优先，其次 Ethernet > WiFi > Cellular，
+        // captive portal 大幅降权。旧逻辑只看传输类型，连上无外网 Wi-Fi
+        // 时会把底层网络钉死在 Wi-Fi 上，放着可用的移动数据不用，
+        // 表现为全部节点超时。无 INTERNET/被挂起的网络不参与选择。
         for ((network, caps) in availableNetworks) {
-            val score = when {
+            // NOT_SUSPENDED 为 API 28+ 能力位，旧系统按版本守卫（见 NetworkClient）。
+            val suspended = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
+                suspended
+            ) {
+                continue
+            }
+            var score = when {
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 3
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 2
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 1
                 else -> 0
             }
-            
-            if (score > bestScore) {
+            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) score += 100
+            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) score -= 50
+
+            // 同分时以 networkHandle 定序，避免 ConcurrentHashMap 迭代序导致抖动切换
+            val currentBest = bestNetwork
+            val better = score > bestScore ||
+                (score == bestScore && currentBest != null &&
+                    network.networkHandle > currentBest.networkHandle)
+            if (better) {
                 bestScore = score
                 bestNetwork = network
                 bestCaps = caps
@@ -247,29 +292,69 @@ class BoxPlatformInterface(
         }
         
         // IPv4 地址
+        var hasInet4Address = false
         val inet4Address = options.inet4Address
         while (inet4Address.hasNext()) {
             val address = inet4Address.next()
+            hasInet4Address = true
             Log.d(TAG, "Adding IPv4 address: ${address.address()}/${address.prefix()}")
             builder.addAddress(address.address(), address.prefix())
         }
-        
+
         // IPv6 地址
+        var hasInet6Address = false
         val inet6Address = options.inet6Address
         while (inet6Address.hasNext()) {
             val address = inet6Address.next()
+            hasInet6Address = true
             Log.d(TAG, "Adding IPv6 address: ${address.address()}/${address.prefix()}")
             builder.addAddress(address.address(), address.prefix())
         }
-        
-        // 自动路由
+
+        // 自动路由：按 IPv6 模式加路由，与配置里的 route_address 保持一致，
+        // 不能无条件双栈。此前 DISABLED 时 TUN 无 IPv6 地址却加 ::/0，
+        // ONLY 时又多加 IPv4 默认路由，都与模式语义矛盾。
         if (options.autoRoute) {
             // DNS 服务器
             builder.addDnsServer(options.dnsServerAddress.value)
-            
-            // 路由
-            builder.addRoute("0.0.0.0", 0)
-            builder.addRoute("::", 0)
+
+            val ipv6Mode = runCatching {
+                val settingsRepo =
+                    org.example.fireflyvpn.data.repository.SettingsRepository(service)
+                kotlinx.coroutines.runBlocking { settingsRepo.ipv6RoutingMode.first() }
+            }.onFailure {
+                Log.w(TAG, "Failed to read IPv6 routing mode; inferring from TUN addresses", it)
+            }.getOrNull() ?: if (hasInet6Address) {
+                org.example.fireflyvpn.data.model.IPv6RoutingMode.ENABLED
+            } else {
+                org.example.fireflyvpn.data.model.IPv6RoutingMode.DISABLED
+            }
+
+            when (ipv6Mode) {
+                org.example.fireflyvpn.data.model.IPv6RoutingMode.DISABLED -> {
+                    if (hasInet4Address) builder.addRoute("0.0.0.0", 0)
+                    // 禁用 IPv6 不能等于放行 IPv6：仍捕获 ::/0 防真实地址泄漏，
+                    // 由核心 ip_version=6 reject 规则黑洞（见 SingBoxConfigGenerator）。
+                    // 核心此时不下发 inet6 地址，需补一个占位地址，否则 Android
+                    // 可能拒绝建立带 IPv6 路由却无 IPv6 地址的 VPN 接口。
+                    if (!hasInet6Address) builder.addAddress("2001:db8::1", 126)
+                    builder.addRoute("::", 0)
+                }
+                org.example.fireflyvpn.data.model.IPv6RoutingMode.ONLY -> {
+                    // 仅 IPv6：不加 IPv4 默认路由（与 route_address 一致）。
+                    if (!hasInet6Address) builder.addAddress("2001:db8::1", 126)
+                    builder.addRoute("::", 0)
+                }
+                else -> {
+                    if (hasInet4Address) builder.addRoute("0.0.0.0", 0)
+                    if (!hasInet6Address) builder.addAddress("2001:db8::1", 126)
+                    builder.addRoute("::", 0)
+                }
+            }
+            Log.d(
+                TAG,
+                "TUN routes: ipv6Mode=$ipv6Mode hasInet4=$hasInet4Address hasInet6=$hasInet6Address"
+            )
         }
         
         // 分应用代理 - 返回是否使用了白名单模式
@@ -438,7 +523,14 @@ class BoxPlatformInterface(
             try {
                 val linkProperties = connectivityManager.getLinkProperties(network) ?: continue
                 val networkCapabilities = connectivityManager.getNetworkCapabilities(network) ?: continue
-                
+                // 不把 VPN 自身的 TUN 接口报给核心，避免核心把默认接口选到
+                // 隧道上形成环路（allNetworks 包含 VPN 网络）。
+                if (!networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
+                    networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                ) {
+                    continue
+                }
+
                 val boxInterface = LibboxNetworkInterface()
                 boxInterface.name = linkProperties.interfaceName ?: continue
                 

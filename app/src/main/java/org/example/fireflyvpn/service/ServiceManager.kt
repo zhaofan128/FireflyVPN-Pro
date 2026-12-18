@@ -4,7 +4,14 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
+import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.example.fireflyvpn.data.model.Node
@@ -15,7 +22,16 @@ import org.example.fireflyvpn.data.model.VpnState
  * VPN服务管理器 - 单例
  */
 object ServiceManager {
-    
+
+    private const val TAG = "ServiceManager"
+    /** CONNECTING 超过此时长仍无结果，判定启动丢失并回滚状态，避免 UI 永久卡住。 */
+    private const val CONNECTING_TIMEOUT_MS = 45_000L
+    private const val DISCONNECTING_TIMEOUT_MS = 15_000L
+
+    private val watchdogScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var stateWatchdogJob: Job? = null
+    private var stateWatchdogGeneration = 0L
+
     private val _vpnState = MutableStateFlow(VpnState.DISCONNECTED)
     val vpnState: StateFlow<VpnState> = _vpnState.asStateFlow()
     
@@ -66,42 +82,136 @@ object ServiceManager {
      * 启动VPN连接
      */
     fun startVpn(context: Context, node: Node, proxyMode: ProxyMode) {
+        val previousState = _vpnState.value
+        val previousNode = _currentNode.value
         notifyConnecting(node)
-        
-        val intent = Intent(context, BoxVpnService::class.java).apply {
-            action = BoxVpnService.ACTION_START
-            putExtra(BoxVpnService.EXTRA_NODE_ID, node.id)
-            putExtra(BoxVpnService.EXTRA_NODE_NAME, node.name)
-            putExtra(BoxVpnService.EXTRA_PROXY_MODE, proxyMode.name)
-        }
-        
-        // 使用 startForegroundService 启动前台服务
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-            context.startForegroundService(intent)
-        } else {
-            context.startService(intent)
+        try {
+            val intent = Intent(context, BoxVpnService::class.java).apply {
+                action = BoxVpnService.ACTION_START
+                putExtra(BoxVpnService.EXTRA_NODE_ID, node.id)
+                putExtra(BoxVpnService.EXTRA_NODE_NAME, node.name)
+                putExtra(BoxVpnService.EXTRA_PROXY_MODE, proxyMode.name)
+            }
+
+            // 使用 startForegroundService 启动前台服务
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        } catch (e: Exception) {
+            // 启动请求本身失败（如后台启动限制）时回滚状态，绝不能卡在 CONNECTING：
+            // 旧连接还在就恢复旧状态，否则回到 DISCONNECTED 并提示错误。
+            Log.e(TAG, "Failed to dispatch VPN start", e)
+            cancelStateWatchdog()
+            if (BoxVpnService.isRunning && previousState == VpnState.CONNECTED) {
+                _currentNode.value = previousNode
+                _vpnState.value = VpnState.CONNECTED
+            } else {
+                _currentNode.value = null
+                _vpnState.value = VpnState.DISCONNECTED
+                _isServiceRunning.value = BoxVpnService.isRunning
+            }
+            _errorMessage.value = "VPN启动失败: ${e.message ?: "无法启动服务"}"
         }
     }
-    
+
     /**
      * 停止VPN连接
      */
     fun stopVpn(context: Context) {
-        val intent = Intent(context, BoxVpnService::class.java).apply {
-            action = BoxVpnService.ACTION_STOP
+        try {
+            val intent = Intent(context, BoxVpnService::class.java).apply {
+                action = BoxVpnService.ACTION_STOP
+            }
+            context.startService(intent)
+        } catch (e: Exception) {
+            // 停止请求发不出去时按核心真实状态回滚，不假装已断开也不卡中间态。
+            Log.e(TAG, "Failed to dispatch VPN stop", e)
+            cancelStateWatchdog()
+            _vpnState.value =
+                if (BoxVpnService.isRunning) VpnState.CONNECTED else VpnState.DISCONNECTED
+            if (!BoxVpnService.isRunning) _currentNode.value = null
+            _isServiceRunning.value = BoxVpnService.isRunning
+            _errorMessage.value = "VPN停止失败: ${e.message ?: "无法停止服务"}"
         }
-        
-        context.startService(intent)
     }
 
     internal fun notifyConnecting(node: Node? = null) {
         _errorMessage.value = null
         _currentNode.value = node
         _vpnState.value = VpnState.CONNECTING
+        scheduleStateWatchdog(VpnState.CONNECTING, CONNECTING_TIMEOUT_MS) {
+            if (BoxVpnService.isRunning) {
+                // 核心其实已起来，只是成功通知丢失：补发 CONNECTED。
+                _vpnState.value = VpnState.CONNECTED
+                _isServiceRunning.value = true
+            } else {
+                Log.w(TAG, "CONNECTING timed out, rolling back to DISCONNECTED")
+                _currentNode.value = null
+                _vpnState.value = VpnState.DISCONNECTED
+                _isServiceRunning.value = false
+                _errorMessage.value = "连接超时，请重试或切换节点"
+            }
+        }
     }
 
     internal fun notifyDisconnecting() {
         _vpnState.value = VpnState.DISCONNECTING
+        scheduleStateWatchdog(VpnState.DISCONNECTING, DISCONNECTING_TIMEOUT_MS) {
+            Log.w(TAG, "DISCONNECTING timed out, reconciling with core state")
+            _vpnState.value =
+                if (BoxVpnService.isRunning) VpnState.CONNECTED else VpnState.DISCONNECTED
+            if (!BoxVpnService.isRunning) _currentNode.value = null
+            _isServiceRunning.value = BoxVpnService.isRunning
+        }
+    }
+
+    /** 核心确认启动成功时发布 CONNECTED，并记录实际启动的节点。 */
+    internal fun notifyConnected(node: Node?) {
+        cancelStateWatchdog()
+        if (node != null) _currentNode.value = node
+        _vpnState.value = VpnState.CONNECTED
+        _isServiceRunning.value = true
+    }
+
+    /**
+     * 中间态看门狗：CONNECTING/DISCONNECTING 若在超时内没有被后续状态取代，
+     * 执行回滚。每次调度递增代次，旧看门狗即使未被及时取消也不会误触发。
+     */
+    private fun scheduleStateWatchdog(
+        expectedState: VpnState,
+        timeoutMs: Long,
+        onTimeout: () -> Unit
+    ) {
+        val generation = synchronized(this) {
+            stateWatchdogJob?.cancel()
+            ++stateWatchdogGeneration
+        }
+        val job = watchdogScope.launch {
+            delay(timeoutMs)
+            val stillCurrent = synchronized(this@ServiceManager) {
+                generation == stateWatchdogGeneration
+            }
+            if (stillCurrent && _vpnState.value == expectedState) {
+                onTimeout()
+            }
+        }
+        synchronized(this) {
+            if (generation == stateWatchdogGeneration) {
+                stateWatchdogJob = job
+            } else {
+                job.cancel()
+            }
+        }
+    }
+
+    private fun cancelStateWatchdog() {
+        synchronized(this) {
+            stateWatchdogGeneration++
+            stateWatchdogJob?.cancel()
+            stateWatchdogJob = null
+        }
     }
     
     /**
@@ -109,6 +219,7 @@ object ServiceManager {
      */
     fun notifyStateChange(preserveConnecting: Boolean = true) {
         if (BoxVpnService.isRunning) {
+            cancelStateWatchdog()
             _vpnState.value = VpnState.CONNECTED
             // 更新流量统计
             _uploadSpeed.value = BoxVpnService.uploadSpeed
@@ -117,12 +228,15 @@ object ServiceManager {
             _downloadTotal.value = BoxVpnService.downloadTotal
             _isServiceRunning.value = true
         } else {
-            if (preserveConnecting && _vpnState.value == VpnState.CONNECTING && _currentNode.value != null) {
+            if (preserveConnecting && _vpnState.value == VpnState.CONNECTING) {
+                // 新启动已在排队（节点可能尚未确定，如系统恢复启动）：保留
+                // CONNECTING，卡死风险由 notifyConnecting 的看门狗兜底。
                 _isServiceRunning.value = false
                 _uploadSpeed.value = 0L
                 _downloadSpeed.value = 0L
                 return
             }
+            cancelStateWatchdog()
             _vpnState.value = VpnState.DISCONNECTED
             _currentNode.value = null
             _uploadSpeed.value = 0L
@@ -135,9 +249,13 @@ object ServiceManager {
      * 通知错误（由BoxVpnService调用）
      */
     fun notifyError(message: String) {
+        cancelStateWatchdog()
         _errorMessage.value = message
         _vpnState.value = VpnState.DISCONNECTED
         _currentNode.value = null
+        _uploadSpeed.value = 0L
+        _downloadSpeed.value = 0L
+        _isServiceRunning.value = BoxVpnService.isRunning
     }
 
     /** 发布不改变 VPN 状态的提示消息。 */

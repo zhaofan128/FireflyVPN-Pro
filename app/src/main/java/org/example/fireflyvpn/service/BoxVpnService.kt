@@ -38,7 +38,10 @@ import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * VPN服务 - 使用sing-box核心
@@ -111,8 +114,25 @@ class BoxVpnService : VpnService() {
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var startJob: Job? = null
     private var stopJob: Job? = null
+    private var restartJob: Job? = null
+    /** 重启连点合并标志（Job 登记前也生效，防并发调用竞态）。 */
+    private val restartInProgress = AtomicBoolean(false)
     private var lastStartId = 0
     private val isStopping = AtomicBoolean(false)
+
+    /**
+     * 生命周期串行化：start/stop/restart 的核心操作都必须持有 [lifecycleMutex]，
+     * 绝不并发进出核心。代次 [lifecycleGeneration] 在每次 start/stop 时递增，
+     * 排队中或执行中的旧操作发现代次已变（或正在停止）必须放弃，stop 后
+     * 不得复活、连点不得并发、旧节点不得在停止后短暂连上。
+     * [lifecycleLock] 只保护 Job 引用与代次的读写（短临界区，不阻塞）。
+     */
+    private val lifecycleMutex = Mutex()
+    private val lifecycleLock = Any()
+    private val lifecycleGeneration = AtomicLong(0L)
+
+    private fun isLifecycleCurrent(generation: Long): Boolean =
+        generation == lifecycleGeneration.get() && !isStopping.get()
     private val startGuardPrefs by lazy { getSharedPreferences("vpn_start_guard", MODE_PRIVATE) }
     private val resourceLock = Any()
     private val notificationLock = Any()
@@ -147,10 +167,16 @@ class BoxVpnService : VpnService() {
                 }
             }
             action == ACTION_RESTART -> {
-                if (isRunning && startJob?.isActive != true && !isStopping.get()) restartVpn()
+                // restartVpn 内部做串行排队与连点合并，这里只挡停止中/未运行。
+                if (isRunning && !isStopping.get()) restartVpn()
             }
             else -> {
-                // 未知 action，启动前台服务然后停止
+                // 未知 action：先作废排队中的启动/重启，再启动前台服务然后停止
+                synchronized(lifecycleLock) {
+                    lifecycleGeneration.incrementAndGet()
+                    startJob?.cancel()
+                    restartJob?.cancel()
+                }
                 startForegroundNotification("正在停止...")
                 stopSelf()
             }
@@ -168,14 +194,39 @@ class BoxVpnService : VpnService() {
         startForegroundNotification(notificationTitle)
         RuntimeLog.info(TAG, "VPN start requested")
 
-        val previousStart = startJob
-        val previousStop = stopJob?.takeIf { it.isActive }
-        startJob = serviceScope.launch {
+        // 新启动作废一切排队中的旧启动/重启：取消而非只 join，否则旧启动
+        // 排队结束后仍会把旧节点短暂连上。代次递增同时让正在执行原生
+        // 初始化、取消不掉的旧操作在发布状态前发现自己已过期并清理放弃。
+        val generation: Long
+        val previousStart: Job?
+        val previousRestart: Job?
+        val previousStop: Job?
+        synchronized(lifecycleLock) {
+            generation = lifecycleGeneration.incrementAndGet()
+            previousStart = startJob
+            previousRestart = restartJob
+            previousStop = stopJob?.takeIf { it.isActive }
+            previousStart?.cancel()
+            previousRestart?.cancel()
+        }
+        val job = serviceScope.launch {
+            var lifecycleLocked = false
             try {
-                withContext(NonCancellable) { previousStart?.join() }
+                // 等被取消的旧操作真正退出（原生调用取消不掉，必须等它收尾），
+                // 再持生命周期锁串行执行；停止清理同理。
+                withContext(NonCancellable) {
+                    previousStart?.join()
+                    previousRestart?.join()
+                    previousStop?.join()
+                }
                 ensureActive()
+                lifecycleMutex.lock()
+                lifecycleLocked = true
+                if (!isLifecycleCurrent(generation)) {
+                    Log.d(TAG, "Start superseded before execution, aborting (gen=$generation)")
+                    return@launch
+                }
                 if (previousStop != null) {
-                    previousStop.join()
                     withContext(Dispatchers.Main) { startForegroundNotification(notificationTitle) }
                 }
 
@@ -270,11 +321,16 @@ class BoxVpnService : VpnService() {
                 // 3. 确保规则集文件存在（从 assets 拷贝兜底）
                 RuleManager.ensureRuleSets(application)
 
-                // 4. 生成sing-box配置
-                if (isStopping.get()) return@launch
+                // 4. 生成sing-box配置。进核心前再查代次：读取设置期间若用户
+                // 已停止或改连其他节点，本次启动必须放弃，不能短暂连上旧节点。
+                if (!isLifecycleCurrent(generation)) {
+                    Log.d(TAG, "Start superseded before core init, aborting (gen=$generation)")
+                    return@launch
+                }
                 markPendingStartNode(activeStartNode.id)
                 startWithNodeIsolation(
-                    allNodes, effectiveNodeId, nodeName, internalSocksPort, restoreSelection = systemStart
+                    allNodes, effectiveNodeId, nodeName, internalSocksPort,
+                    restoreSelection = systemStart, generation = generation
                 ) { candidates ->
                     configGenerator.generateConfig(
                         candidates,
@@ -295,18 +351,36 @@ class BoxVpnService : VpnService() {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to start VPN", e)
-                RuntimeLog.error(TAG, "VPN start failed", e)
-                withContext(Dispatchers.Main) {
-                    ServiceManager.notifyError("VPN启动失败: ${e.message}")
+                if (!isLifecycleCurrent(generation)) {
+                    // 已被更新的启动/停止取代：只记录，绝不能报错或 stopVpn
+                    // 把新操作一起杀掉。
+                    Log.w(TAG, "Superseded start failed, ignoring (gen=$generation)", e)
+                } else {
+                    Log.e(TAG, "Failed to start VPN", e)
+                    RuntimeLog.error(TAG, "VPN start failed", e)
+                    withContext(Dispatchers.Main) {
+                        ServiceManager.notifyError("VPN启动失败: ${e.message}")
+                    }
+                    stopVpn()
                 }
-                stopVpn()
+            } finally {
+                if (lifecycleLocked) lifecycleMutex.unlock()
             }
         }
+        synchronized(lifecycleLock) {
+            // 仅当仍是最新代次时登记为当前 startJob，避免覆盖更新的启动。
+            if (generation == lifecycleGeneration.get()) startJob = job
+        }
     }
-    
+
+    /**
+     * 初始化核心。调用方必须持有生命周期锁（start/restart 串行队列），
+     * 因此这里不会与另一次初始化并发；覆盖 platformInterface/commandServer
+     * 前先释放旧资源，部分创建失败也立即清理，杜绝旧核心/监控泄漏叠加。
+     */
     private suspend fun initializeLibbox(configContent: String) {
         withContext(Dispatchers.IO) {
+            cleanupResources()
             try {
                 // 设置工作目录
                 val workDir = File(filesDir, "sing-box")
@@ -325,9 +399,10 @@ class BoxVpnService : VpnService() {
                 // 读取配置文件内容
                 Log.d(TAG, "Config content length: ${configContent.length}")
 
-                // 创建平台接口并启动网络监控
-                platformInterface = BoxPlatformInterface(this@BoxVpnService)
-                platformInterface?.startNetworkMonitor()
+                // 创建平台接口并启动网络监控（先建本地引用，成功后再在锁内发布）
+                val newPlatformInterface = BoxPlatformInterface(this@BoxVpnService)
+                newPlatformInterface.startNetworkMonitor()
+                synchronized(resourceLock) { platformInterface = newPlatformInterface }
 
                 // 创建 CommandServerHandler
                 val serverHandler = object : io.nekohasekai.libbox.CommandServerHandler {
@@ -349,13 +424,14 @@ class BoxVpnService : VpnService() {
                 }
 
                 // 创建 CommandServer（替代旧版 BoxService）
-                commandServer = Libbox.newCommandServer(serverHandler, platformInterface)
-                commandServer?.start()
+                val newCommandServer = Libbox.newCommandServer(serverHandler, newPlatformInterface)
+                synchronized(resourceLock) { commandServer = newCommandServer }
+                newCommandServer.start()
 
                 // 启动或重载 sing-box 服务实例
                 val overrideOptions = io.nekohasekai.libbox.OverrideOptions()
                 RuntimeLog.info(TAG, "启动核心：配置 ${configContent.length} 字节")
-                commandServer?.startOrReloadService(configContent, overrideOptions)
+                newCommandServer.startOrReloadService(configContent, overrideOptions)
                 RuntimeLog.info(TAG, "核心启动返回")
                 deleteLegacyConfigFile()
 
@@ -369,6 +445,9 @@ class BoxVpnService : VpnService() {
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to initialize libbox", e)
                 RuntimeLog.error(TAG, "Failed to initialize libbox", e)
+                // 部分创建的平台接口/CommandServer 立即释放，不等上层重试清理；
+                // cleanupResources 原子摘除引用，与 onDestroy 并发也只关一次。
+                cleanupResources()
                 throw e
             }
         }
@@ -385,7 +464,16 @@ class BoxVpnService : VpnService() {
     private var fallbackDownloadTotalOffset = 0L
     
     private fun startCommandClient() {
-        commandClientJob = serviceScope.launch {
+        // 覆盖前先取消旧任务并断开旧客户端，避免多次初始化泄漏连接与协程。
+        val previous = synchronized(resourceLock) {
+            val captured = commandClientJob to commandClient
+            commandClientJob = null
+            commandClient = null
+            captured
+        }
+        previous.first?.cancel()
+        runCatching { previous.second?.disconnect() }
+        val job = serviceScope.launch {
             try {
                 delay(1000)  // 等待服务启动
 
@@ -484,10 +572,27 @@ class BoxVpnService : VpnService() {
                     return@launch
                 }
                 
-                commandClient = io.nekohasekai.libbox.CommandClient(handler, options)
-                commandClient?.connect()
+                val newClient = io.nekohasekai.libbox.CommandClient(handler, options)
+                // 发布前确认自己仍是当前任务：清理/新初始化已把 commandClientJob
+                // 摘除或替换时，本地客户端直接断开，绝不覆盖发布造成泄漏/复活。
+                val published = synchronized(resourceLock) {
+                    if (commandClientJob === currentCoroutineContext()[Job] && isRunning) {
+                        commandClient = newClient
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (!published) {
+                    runCatching { newClient.disconnect() }
+                    Log.d(TAG, "Command client discarded: superseded during setup")
+                    return@launch
+                }
+                newClient.connect()
                 Log.d(TAG, "Command client started")
-                
+
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 // 只在服务仍在运行时记录错误，否则静默忽略
                 if (isRunning) {
@@ -496,6 +601,7 @@ class BoxVpnService : VpnService() {
                 }
             }
         }
+        synchronized(resourceLock) { commandClientJob = job }
     }
     
     private fun selectNodeInternal(nodeId: String) {
@@ -533,6 +639,9 @@ class BoxVpnService : VpnService() {
     private var baseRxBytes = 0L
     
     private fun startTrafficMonitor() {
+        // 覆盖前取消旧监控协程，避免多次初始化叠加多个流量循环。
+        trafficMonitorJob?.cancel()
+        trafficMonitorJob = null
         currentTrafficSource = TrafficSource.WAITING_FOR_CORE
         lastSingBoxTrafficStatusAt = 0L
         trafficStatsFallbackActive = false
@@ -814,6 +923,7 @@ class BoxVpnService : VpnService() {
         nodeName: String,
         internalSocksPort: Int,
         restoreSelection: Boolean = false,
+        generation: Long,
         buildConfig: (List<Node>) -> String
     ) {
         val rejected = mutableListOf<RejectedNode>()
@@ -825,6 +935,14 @@ class BoxVpnService : VpnService() {
                 },
                 cleanup = { cleanupResources() },
                 onRejected = { rejected += it })
+            if (!isLifecycleCurrent(generation)) {
+                // 原生初始化期间用户已停止/改连：核心刚起来也必须立即拆掉，
+                // 绝不发布 CONNECTED 复活。抛 Cancellation 让上层静默收尾，
+                // 排队中的 stop/新启动随后持锁完成清理或启动。
+                Log.d(TAG, "Core started for superseded generation, tearing down (gen=$generation)")
+                cleanupResources()
+                throw CancellationException("VPN start superseded")
+            }
             if (selectedNodeId != null) {
                 val settings = SettingsRepository(application)
                 try {
@@ -834,14 +952,26 @@ class BoxVpnService : VpnService() {
                     RuntimeLog.warn(TAG, "Could not save VPN node selection", e)
                 }
             }
-            withContext(Dispatchers.Main) {
-                currentInternalSocksPort = internalSocksPort
-                currentNodeName = nodeName
-                currentNodeId = selectedNodeId
-                currentUsageSessionId = usageReporter.newSessionId()
-                isRunning = true
-                clearPendingStartNode()
-                ServiceManager.notifyStateChange()
+            // 发布在主线程与 stopVpn 的代次递增串行化：要么先发布后被停止
+            // 正常拆掉，要么发现已过期而根本不发布，不存在中间复活窗口。
+            val published = withContext(Dispatchers.Main) {
+                if (!isLifecycleCurrent(generation)) {
+                    false
+                } else {
+                    currentInternalSocksPort = internalSocksPort
+                    currentNodeName = startedNodes.firstOrNull()?.name ?: nodeName
+                    currentNodeId = selectedNodeId
+                    currentUsageSessionId = usageReporter.newSessionId()
+                    isRunning = true
+                    clearPendingStartNode()
+                    ServiceManager.notifyConnected(startedNodes.firstOrNull())
+                    true
+                }
+            }
+            if (!published) {
+                Log.d(TAG, "Publish aborted for superseded generation (gen=$generation)")
+                cleanupResources()
+                throw CancellationException("VPN start superseded")
             }
             usageReporter.flushAsync()
             val dao = org.example.fireflyvpn.data.local.AppDatabase.getInstance(application).nodeDao()
@@ -875,8 +1005,18 @@ class BoxVpnService : VpnService() {
             return
         }
         val stopStartId = lastStartId
-        val pendingStart = startJob
-        pendingStart?.cancel()
+        // 代次递增 + 取消排队中的启动/重启：停止后旧操作不得复活，
+        // 排队启动不得在停止后把旧节点短暂连上。正在原生初始化的操作
+        // 取消不掉，但会在发布前发现代次过期并自行拆掉核心。
+        val pendingStart: Job?
+        val pendingRestart: Job?
+        synchronized(lifecycleLock) {
+            lifecycleGeneration.incrementAndGet()
+            pendingStart = startJob
+            pendingRestart = restartJob
+            pendingStart?.cancel()
+            pendingRestart?.cancel()
+        }
         notificationUpdatesEnabled = false
 
         // TUN 必须是关闭请求到达后的第一个阻塞操作。命令客户端或网络监控的
@@ -909,19 +1049,59 @@ class BoxVpnService : VpnService() {
         removeVpnNotification()
         Log.d(TAG, "Foreground stopped in ${System.currentTimeMillis() - stopStartTime}ms")
 
-        stopJob = serviceScope.launch {
-            pendingStart?.join()
-            stopVpnInternal(stopStartId)
+        val job = serviceScope.launch {
+            // 等被取消的启动/重启真正退出后，持生命周期锁串行清理；
+            // 期间新启动只能排队等锁，不会与清理并发进出核心。
+            withContext(NonCancellable) {
+                pendingStart?.join()
+                pendingRestart?.join()
+            }
+            lifecycleMutex.withLock {
+                stopVpnInternal(stopStartId)
+            }
         }
+        synchronized(lifecycleLock) { stopJob = job }
     }
     
     private fun restartVpn() {
+        // 连点合并：已有重启排队/执行时直接忽略后续请求，绝不并发重启。
+        // 重启不递增代次（它延续当前连接意图），但捕获当前代次：期间用户
+        // 停止或改连其他节点会递增代次并取消本任务，重启不得在 stop 后复活。
+        val generation: Long
+        val previousStart: Job?
+        val previousStop: Job?
+        synchronized(lifecycleLock) {
+            if (isStopping.get()) {
+                Log.d(TAG, "Restart ignored: VPN is stopping")
+                return
+            }
+            if (restartJob?.isActive == true || !restartInProgress.compareAndSet(false, true)) {
+                Log.d(TAG, "Restart ignored: already in progress")
+                return
+            }
+            generation = lifecycleGeneration.get()
+            previousStart = startJob?.takeIf { it.isActive }
+            previousStop = stopJob?.takeIf { it.isActive }
+        }
         Log.d(TAG, "Restarting VPN")
         RuntimeLog.info(TAG, "VPN restart requested")
-        
-        serviceScope.launch {
+
+        val job = serviceScope.launch {
+            var lifecycleLocked = false
             try {
-                // 保存当前配置
+                // 串行队列：等排在前面的启动/停止完成，再持生命周期锁执行。
+                withContext(NonCancellable) {
+                    previousStart?.join()
+                    previousStop?.join()
+                }
+                ensureActive()
+                lifecycleMutex.lock()
+                lifecycleLocked = true
+                if (!isLifecycleCurrent(generation)) {
+                    Log.d(TAG, "Restart superseded before execution, aborting (gen=$generation)")
+                    return@launch
+                }
+                // 持锁后才保存当前配置，避免排队期间节点已变还重启旧节点
                 val savedNodeName = currentNodeName
                 val activeNode = ServiceManager.currentNode.value
                 withContext(Dispatchers.Main) { ServiceManager.notifyConnecting(activeNode) }
@@ -1026,27 +1206,38 @@ class BoxVpnService : VpnService() {
                         if (allNodes.isEmpty()) {
                             Log.e(TAG, "No core compatible nodes available during restart")
                             RuntimeLog.error(TAG, "VPN restart failed: no core compatible nodes available")
-                            withContext(Dispatchers.Main) {
-                                ServiceManager.notifyError("\u5f53\u524d\u8282\u70b9\u5217\u8868\u6ca1\u6709\u6838\u5fc3\u652f\u6301\u7684\u8282\u70b9")
+                            if (isLifecycleCurrent(generation)) {
+                                withContext(Dispatchers.Main) {
+                                    ServiceManager.notifyError("\u5f53\u524d\u8282\u70b9\u5217\u8868\u6ca1\u6709\u6838\u5fc3\u652f\u6301\u7684\u8282\u70b9")
+                                }
+                                stopVpn()
                             }
-                            stopVpn()
                             return@launch
                         }
                         if (selectedNodeId != null && allNodes.none { it.id == selectedNodeId }) {
                             Log.e(TAG, "Selected node is not core compatible during restart: $selectedNodeId")
                             RuntimeLog.error(TAG, "VPN restart failed: selected node is not core compatible")
-                            withContext(Dispatchers.Main) {
-                                ServiceManager.notifyError("\u6240\u9009\u8282\u70b9\u914d\u7f6e\u4e0d\u88ab\u6838\u5fc3\u652f\u6301")
+                            if (isLifecycleCurrent(generation)) {
+                                withContext(Dispatchers.Main) {
+                                    ServiceManager.notifyError("\u6240\u9009\u8282\u70b9\u914d\u7f6e\u4e0d\u88ab\u6838\u5fc3\u652f\u6301")
+                                }
+                                stopVpn()
                             }
-                            stopVpn()
                             return@launch
                         }
 
                         RuleManager.ensureRuleSets(application)
 
+                        if (!isLifecycleCurrent(generation)) {
+                            Log.d(TAG, "Restart superseded before core init, aborting (gen=$generation)")
+                            return@launch
+                        }
                         val restartNode = allNodes.firstOrNull { it.id == selectedNodeId } ?: allNodes.first()
                         markPendingStartNode(restartNode.id)
-                        startWithNodeIsolation(listOf(restartNode), restartNode.id, savedNodeName, internalSocksPort) { candidates ->
+                        startWithNodeIsolation(
+                            listOf(restartNode), restartNode.id, savedNodeName, internalSocksPort,
+                            generation = generation
+                        ) { candidates ->
                             configGenerator.generateConfig(
                                 candidates,
                                 restartNode.id,
@@ -1064,14 +1255,24 @@ class BoxVpnService : VpnService() {
                         }
                     }
                 }
-                if (!isRunning) stopVpn()
+                if (!isRunning && isLifecycleCurrent(generation)) stopVpn()
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                RuntimeLog.error(TAG, "VPN restart failed", error)
-                withContext(Dispatchers.Main) { ServiceManager.notifyError("VPN重启失败: ${error.message}") }
-                stopVpn()
+                if (!isLifecycleCurrent(generation)) {
+                    Log.w(TAG, "Superseded restart failed, ignoring (gen=$generation)", error)
+                } else {
+                    RuntimeLog.error(TAG, "VPN restart failed", error)
+                    withContext(Dispatchers.Main) { ServiceManager.notifyError("VPN重启失败: ${error.message}") }
+                    stopVpn()
+                }
+            } finally {
+                if (lifecycleLocked) lifecycleMutex.unlock()
+                restartInProgress.set(false)
             }
+        }
+        synchronized(lifecycleLock) {
+            if (restartJob?.isActive != true) restartJob = job
         }
     }
 
@@ -1151,9 +1352,10 @@ class BoxVpnService : VpnService() {
             enabled = true,
             port = actualPort,
             socksPort = socksPort,
-            authEnabled = runCatching { settingsRepo.lanProxyAuthEnabled.first() }.getOrDefault(false),
+            // 鉴权强制开启；密码经 ensure 生成/迁移为强随机并加密存储。
+            authEnabled = true,
             username = runCatching { settingsRepo.lanProxyUsername.first() }.getOrDefault("firefly"),
-            password = runCatching { settingsRepo.lanProxyPassword.first() }.getOrDefault("firefly")
+            password = settingsRepo.ensureLanProxyPassword()
         )
     }
 
@@ -1324,6 +1526,8 @@ class BoxVpnService : VpnService() {
         Log.d(TAG, "onDestroy")
         removeVpnNotification()
         finishUsageSession()
+        // 作废一切排队/执行中的生命周期操作，防止销毁后发布 CONNECTED 复活
+        synchronized(lifecycleLock) { lifecycleGeneration.incrementAndGet() }
         // 立即取消所有协程
         serviceScope.cancel()
 

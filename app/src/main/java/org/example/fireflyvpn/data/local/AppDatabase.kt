@@ -30,6 +30,11 @@ abstract class AppDatabase : RoomDatabase() {
     companion object {
         private const val TAG = "AppDatabase"
         private const val DB_NAME = "firefly_vpn.db"
+        private const val RECOVERY_PREFS = "app_database_recovery"
+        private const val KEY_RECOVERY_NOTICE_PENDING = "recovery_notice_pending"
+        private const val KEY_RECOVERY_BACKUP_NAME = "recovery_backup_name"
+        private const val KEY_RECOVERY_REASON = "recovery_reason"
+        private const val KEY_RECOVERY_AT = "recovery_at"
         private val SQLITE_PLAIN_HEADER = "SQLite format 3\u0000".toByteArray(Charsets.US_ASCII)
         @Volatile
         private var sqlCipherLibLoaded = false
@@ -37,26 +42,66 @@ abstract class AppDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: AppDatabase? = null
         
+        /**
+         * 打开（或复用）加密数据库。注意：首次调用会同步加载 SQLCipher 并打开
+         * 数据库，调用方应避免在主线程首次调用（VpnApplication 已在 IO 线程预热）。
+         *
+         * 打开失败（含无迁移路径、降级、口令/文件损坏）时绝不直接删库：先把原
+         * 数据库及 -wal/-shm/-journal 整体重命名隔离备份，再重建空库，并写入
+         * 待提示标志（见 [consumeRecoveryNotice]），供 UI 告知用户数据已重置、
+         * 旧库备份保留在何处。隔离备份失败则抛错中止，宁可打不开也不销毁数据。
+         */
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
+                INSTANCE?.let { return@synchronized it }
                 val appContext = context.applicationContext
                 ensureSqlCipherLoaded()
-                deleteLegacyPlaintextDatabaseIfNeeded(appContext)
+                quarantineLegacyPlaintextDatabaseIfNeeded(appContext)
                 var instance = buildEncryptedDatabase(appContext)
                 runCatching {
                     // Force open once to validate passphrase/file format, but do not close it here.
                     instance.openHelper.writableDatabase
                 }.onFailure { error ->
-                    Log.w(TAG, "Failed to open encrypted database, recreating.", error)
+                    Log.w(TAG, "Failed to open encrypted database, quarantining and recreating.", error)
                     runCatching { instance.close() }
-                    deleteDatabaseFiles(appContext)
+                    quarantineDatabaseFiles(appContext, "open_failed: ${error.javaClass.simpleName}")
                     instance = buildEncryptedDatabase(appContext)
                     runCatching { instance.openHelper.writableDatabase }
+                        .onFailure { rebuildError ->
+                            // 重建后仍打不开：同样隔离保留现场再抛错，不删任何文件。
+                            runCatching { instance.close() }
+                            runCatching {
+                                quarantineDatabaseFiles(
+                                    appContext,
+                                    "rebuild_failed: ${rebuildError.javaClass.simpleName}"
+                                )
+                            }.onFailure { Log.e(TAG, "Failed to quarantine rebuilt database", it) }
+                        }
                         .getOrElse { throw it }
                 }
                 INSTANCE = instance
                 instance
             }
+        }
+
+        /** 是否有尚未告知用户的数据库隔离重建事件。 */
+        fun hasPendingRecoveryNotice(context: Context): Boolean =
+            context.applicationContext
+                .getSharedPreferences(RECOVERY_PREFS, Context.MODE_PRIVATE)
+                .getBoolean(KEY_RECOVERY_NOTICE_PENDING, false)
+
+        /**
+         * 取走并清除待提示标志。返回备份文件名（无待提示时返回 null），
+         * UI 应据此提示用户：本地数据已重置，旧数据库已隔离备份未删除。
+         */
+        fun consumeRecoveryNotice(context: Context): String? {
+            val prefs = context.applicationContext
+                .getSharedPreferences(RECOVERY_PREFS, Context.MODE_PRIVATE)
+            if (!prefs.getBoolean(KEY_RECOVERY_NOTICE_PENDING, false)) return null
+            val backupName = prefs.getString(KEY_RECOVERY_BACKUP_NAME, null)
+            prefs.edit().putBoolean(KEY_RECOVERY_NOTICE_PENDING, false).apply()
+            // 有待提示但无文件可备份时返回空串，与“无待提示”的 null 区分。
+            return backupName ?: ""
         }
 
         private fun buildEncryptedDatabase(context: Context): AppDatabase {
@@ -69,7 +114,8 @@ abstract class AppDatabase : RoomDatabase() {
             )
                 .openHelperFactory(factory)
                 .addMigrations(MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
-                .fallbackToDestructiveMigration()
+                // 不使用 fallbackToDestructiveMigration：无迁移路径（含降级）时
+                // 打开会抛错，走 getInstance 的“隔离备份后重建”流程，旧库不被销毁。
                 .build()
         }
 
@@ -148,7 +194,7 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
-        private fun deleteLegacyPlaintextDatabaseIfNeeded(context: Context) {
+        private fun quarantineLegacyPlaintextDatabaseIfNeeded(context: Context) {
             val dbFile = context.getDatabasePath(DB_NAME)
             if (!dbFile.exists()) return
 
@@ -157,8 +203,8 @@ abstract class AppDatabase : RoomDatabase() {
                 return
             }
 
-            Log.w(TAG, "Detected legacy plaintext database. Deleting and recreating encrypted database.")
-            deleteDatabaseFiles(context)
+            Log.w(TAG, "Detected legacy plaintext database. Quarantining and recreating encrypted database.")
+            quarantineDatabaseFiles(context, "legacy_plaintext")
         }
 
         private fun readHeader(file: File, length: Int): ByteArray? {
@@ -170,19 +216,63 @@ abstract class AppDatabase : RoomDatabase() {
             }.getOrNull()
         }
 
-        private fun deleteIfExists(file: File) {
-            if (file.exists() && !file.delete()) {
-                Log.w(TAG, "Failed to delete database sidecar: ${file.absolutePath}")
+        /**
+         * 把数据库主文件及 sidecar 整体重命名为带时间戳的隔离备份，并记录
+         * 待提示标志。任一文件移动失败都抛错中止重建，绝不退而删库。
+         * 返回备份主文件名；无文件可备份时返回 null（仍记录提示标志）。
+         */
+        private fun quarantineDatabaseFiles(context: Context, reason: String): String? {
+            val dbFile = context.getDatabasePath(DB_NAME)
+            val parent = dbFile.parentFile
+                ?: throw IllegalStateException("Database directory unavailable, refusing to recreate")
+            val suffixes = listOf("", "-wal", "-shm", "-journal")
+            val existing = suffixes.map { File(parent, DB_NAME + it) }.filter { it.exists() }
+            var backupName: String? = null
+            if (existing.isNotEmpty()) {
+                val stamp = System.currentTimeMillis()
+                var backupBase = "$DB_NAME.corrupt-$stamp"
+                var attempt = 0
+                while (File(parent, backupBase).exists()) {
+                    attempt++
+                    backupBase = "$DB_NAME.corrupt-$stamp-$attempt"
+                }
+                for (file in existing) {
+                    val suffix = file.name.removePrefix(DB_NAME)
+                    moveFileOrThrow(file, File(parent, backupBase + suffix))
+                }
+                backupName = backupBase
+                Log.w(TAG, "Database quarantined as $backupBase (reason=$reason)")
             }
+            runCatching {
+                context.getSharedPreferences(RECOVERY_PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(KEY_RECOVERY_NOTICE_PENDING, true)
+                    .putString(KEY_RECOVERY_BACKUP_NAME, backupName)
+                    .putString(KEY_RECOVERY_REASON, reason)
+                    .putLong(KEY_RECOVERY_AT, System.currentTimeMillis())
+                    .commit()
+            }.onFailure { Log.w(TAG, "Failed to record database recovery notice", it) }
+            return backupName
         }
 
-        private fun deleteDatabaseFiles(context: Context) {
-            val dbFile = context.getDatabasePath(DB_NAME)
-            context.deleteDatabase(DB_NAME)
-            val parent = dbFile.parentFile ?: return
-            deleteIfExists(File(parent, "$DB_NAME-wal"))
-            deleteIfExists(File(parent, "$DB_NAME-shm"))
-            deleteIfExists(File(parent, "$DB_NAME-journal"))
+        private fun moveFileOrThrow(source: File, target: File) {
+            if (source.renameTo(target)) return
+            // 跨文件系统等情况下 rename 可能失败：复制成功后才移除源文件。
+            try {
+                source.inputStream().use { input ->
+                    target.outputStream().use { output -> input.copyTo(output) }
+                }
+            } catch (e: Exception) {
+                runCatching { target.delete() }
+                throw IllegalStateException(
+                    "Failed to quarantine database file ${source.name}, refusing to delete it", e
+                )
+            }
+            if (!source.delete()) {
+                throw IllegalStateException(
+                    "Quarantined copy made but original ${source.name} could not be moved aside"
+                )
+            }
         }
     }
 }

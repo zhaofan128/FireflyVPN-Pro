@@ -191,6 +191,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _autoTestWeightedScores = MutableStateFlow<Map<String, WeightedNodeScore>>(emptyMap())
     val autoTestWeightedScores = _autoTestWeightedScores.asStateFlow()
     private var autoTestJob: Job? = null
+
+    // CONNECTING/DISCONNECTING 期间点选的待切换节点（见 selectNode）
+    private var pendingNodeSwitch: Node? = null
+    private var pendingNodeSwitchJob: Job? = null
     
     val selectedNodeGroupId = settingsRepository.selectedNodeGroupId.stateIn(
         viewModelScope,
@@ -330,6 +334,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         TunStackMode.GVISOR
     )
     
+    val publicNodeRiskAcknowledged = settingsRepository.publicNodeRiskAcknowledged.stateIn(
+        viewModelScope, SharingStarted.Lazily, false
+    )
+    val usageReportEnabled = settingsRepository.usageReportEnabled.stateIn(
+        viewModelScope, SharingStarted.Lazily, false
+    )
     val isUserAgreementAccepted = settingsRepository.isUserAgreementAccepted.stateIn(
         viewModelScope,
         SharingStarted.Lazily,
@@ -388,9 +398,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val lanProxyEnabled = settingsRepository.lanProxyEnabled.stateIn(viewModelScope, SharingStarted.Lazily, false)
     val lanProxyAutoPort = settingsRepository.lanProxyAutoPort.stateIn(viewModelScope, SharingStarted.Lazily, true)
     val lanProxyPort = settingsRepository.lanProxyPort.stateIn(viewModelScope, SharingStarted.Lazily, AppConfig.LAN_PROXY_DEFAULT_PORT)
-    val lanProxyAuthEnabled = settingsRepository.lanProxyAuthEnabled.stateIn(viewModelScope, SharingStarted.Lazily, false)
+    val lanProxyAuthEnabled = settingsRepository.lanProxyAuthEnabled.stateIn(viewModelScope, SharingStarted.Lazily, true)
     val lanProxyUsername = settingsRepository.lanProxyUsername.stateIn(viewModelScope, SharingStarted.Lazily, "firefly")
-    val lanProxyPassword = settingsRepository.lanProxyPassword.stateIn(viewModelScope, SharingStarted.Lazily, "firefly")
+    val lanProxyPassword = settingsRepository.lanProxyPassword.stateIn(viewModelScope, SharingStarted.Lazily, "")
     
     val vpnState = ServiceManager.vpnState
     
@@ -1000,8 +1010,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     
     /**
      * URL Test 所有节点延迟 (通过 ClashAPI)
-     * VPN 运行中 → 用现有 ClashAPI (port 9090)
-     * VPN 未运行 → 启动临时无头 sing-box 实例 (port 19090)
+     * VPN 未运行 → 启动临时无头 sing-box 实例 (port 19090) 整组测试。
+     * VPN 运行中 → 当前配置只包含已连接的单个节点（见 BoxVpnService 单节点启动），
+     * 整组节点不在配置内，对它们请求 delay 只会 404。此前把 404 写库标死，
+     * 一次已连接整组测速就毒化整个分组。因此已连接时只测配置内实际存在的
+     * 节点（查 /proxies 求交集），其余节点不测、不写库，并明确提示用户；
+     * LatencyTester 对 404/非 200 另有不写库兜底。也不改走无头实例：
+     * VPN 连接时无头实例的默认接口可能绑到 tun，整组 503 误标风险更高。
      */
     fun urlTestAllNodes(targetNodes: List<Node>? = null) {
         urlTestAllNodesInternal(
@@ -1045,19 +1060,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 val testNodes: List<Node>
                 val skippedCount: Int
+                var notInConfigCount = 0
+                // 已连接时收藏节点与配置内节点 ID 不同但链接相同：用配置内 tag
+                // 测试，结果再映射回分组内节点 ID 写库。
+                var tagToOriginalId: Map<String, String> = emptyMap()
                 
                 if (isVpnRunning) {
                     val compatible = withContext(Dispatchers.IO) { NodeCompatibility.filterStructure(currentNodes) }
                     recordRejectedNodes(compatible.rejected)
-                    skippedCount = compatible.rejected.size
-                    testNodes = compatible.nodes
-                    if (testNodes.isEmpty()) {
-                        _error.value = "当前分组没有兼容的节点，已跳过测试"
+                    clashApiPort = 9090
+                    val proxiesBody = withContext(Dispatchers.IO) {
+                        fetchClashProxiesBody(clashApiPort)
+                    }
+                    if (proxiesBody == null) {
+                        _error.value = "无法读取当前 VPN 配置（ClashAPI 无响应），已取消 URL Test，未标记任何节点不可用"
                         return@launch
                     }
-                    // VPN 已连接，直接使用现有 ClashAPI
-                    clashApiPort = 9090
-                    Log.d(tag, "URL Test via existing VPN ClashAPI (port $clashApiPort)")
+                    val connectedNode = ServiceManager.currentNode.value
+                    val inConfig = compatible.nodes.mapNotNull { node ->
+                        when {
+                            proxiesBody.contains("\"${node.id}\"") -> node
+                            connectedNode != null &&
+                                proxiesBody.contains("\"${connectedNode.id}\"") &&
+                                node.getRawLinkPlain() == connectedNode.getRawLinkPlain() ->
+                                node.copy(id = connectedNode.id)
+                            else -> null
+                        }
+                    }.distinctBy { it.id }
+                    tagToOriginalId = inConfig.associate { tested ->
+                        tested.id to (compatible.nodes.firstOrNull {
+                            it.id == tested.id ||
+                                it.getRawLinkPlain() == tested.getRawLinkPlain()
+                        }?.id ?: tested.id)
+                    }
+                    notInConfigCount = compatible.nodes.size - tagToOriginalId.values.distinct().size
+                    skippedCount = compatible.rejected.size + notInConfigCount
+                    testNodes = inConfig
+                    if (testNodes.isEmpty()) {
+                        _error.value = "VPN 已连接，当前配置仅包含已连接节点，本组无可测节点；断开后可整组 URL Test，未标记任何节点不可用"
+                        return@launch
+                    }
+                    Log.d(
+                        tag,
+                        "URL Test via existing VPN ClashAPI (port $clashApiPort), " +
+                            "in-config=${testNodes.size}, not-in-config=$notInConfigCount (not tested, not persisted)"
+                    )
                 } else {
                     // VPN 未连接，启动临时无头 sing-box 实例
                     clashApiPort = org.example.fireflyvpn.network.UrlTestManager.CLASH_API_PORT
@@ -1089,6 +1136,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 val conn = checkUrl.openConnection() as java.net.HttpURLConnection
                                 conn.connectTimeout = 2000
                                 conn.readTimeout = 2000
+                                conn.setRequestProperty(
+                                    "Authorization",
+                                    org.example.fireflyvpn.util.ClashApiSecret.authorizationHeader()
+                                )
                                 if (conn.responseCode == 200) {
                                     ready = true
                                     conn.disconnect()
@@ -1121,23 +1172,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 
                 Log.d(tag, "URL Testing ${currentNodes.size} nodes via ClashAPI (port=$clashApiPort)")
                 
-                val results = latencyTester.urlTestAllNodes(
+                val (effectiveTimeoutMs, effectiveConcurrency) = adaptiveTestParams(
+                    baseTimeoutMs = urlTestTimeoutMs.value,
+                    baseConcurrency = urlTestConcurrency.value,
+                    cellularTimeoutCapMs = 12_000L,
+                    cellularConcurrencyCap = 5
+                )
+                val rawResults = latencyTester.urlTestAllNodes(
                     nodes = testNodes,
                     clashApiPort = clashApiPort,
                     targetUrl = AppConfig.URL_TEST_URL,
-                    timeoutMs = urlTestTimeoutMs.value,
-                    concurrency = urlTestConcurrency.value
+                    timeoutMs = effectiveTimeoutMs,
+                    concurrency = effectiveConcurrency
                 ) { completed, _ ->
                     _testingLabel.value = "URL Test(${completed + skippedCount}/${currentNodes.size})"
                     onProgress?.invoke(completed + skippedCount, currentNodes.size)
                 }
-                Log.d(tag, "Got ${results.size} URL test results")
-                
-                // 更新数据库
+                Log.d(tag, "Got ${rawResults.size} URL test results")
+                val remapped = rawResults.map { result ->
+                    tagToOriginalId[result.nodeId]?.let { result.copy(nodeId = it) } ?: result
+                }
+                val (results, massTimeout) = applyMassTimeoutGuard(remapped)
+
+                // 更新数据库（未知结果在 recordLatencyResults 内被过滤，不写库）
                 recordLatencyResults(results)
-                val incompatibleCount = skippedCount + results.count { it.configurationError != null }
+                val incompatibleCount = (skippedCount - notInConfigCount) +
+                    results.count { it.configurationError != null }
+                val messages = mutableListOf<String>()
+                if (massTimeout) {
+                    messages += "整组节点全部超时，疑似当前网络/运营商问题，已保留原有节点状态未标不可用"
+                }
+                if (notInConfigCount > 0) {
+                    messages += "VPN 已连接，仅测试了当前配置内的 ${testNodes.size} 个节点，其余 $notInConfigCount 个未测（断开后可整组测试）"
+                }
                 if (incompatibleCount > 0) {
-                    _error.value = "已跳过 $incompatibleCount 个配置不兼容的节点，其余节点已完成 URL Test"
+                    messages += "已跳过 $incompatibleCount 个配置不兼容的节点"
+                }
+                if (messages.isNotEmpty()) {
+                    _error.value = messages.joinToString("；")
                 }
             } finally {
                 withContext(NonCancellable) {
@@ -1393,20 +1465,145 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         
         // 统一使用 Socket 测试 (直接连接节点服务器测试可达性)
         // 即使 VPN 运行中也可以工作，因为测试的是节点服务器本身
-        val results = latencyTester.testAllNodes(
+        // （本应用被排除在 TUN 之外，Socket 走物理网络）。
+        val (effectiveTimeoutMs, effectiveConcurrency) = adaptiveTestParams(
+            baseTimeoutMs = tcpingTestTimeoutMs.value,
+            baseConcurrency = tcpingConcurrency.value,
+            cellularTimeoutCapMs = 10_000L,
+            cellularConcurrencyCap = 6
+        )
+        val rawResults = latencyTester.testAllNodes(
             nodes = currentNodes,
-            timeoutMs = tcpingTestTimeoutMs.value,
-            concurrency = tcpingConcurrency.value,
+            timeoutMs = effectiveTimeoutMs,
+            concurrency = effectiveConcurrency,
             onProgress = onProgress
         )
-        Log.d(tag, "Got ${results.size} test results")
-        RuntimeLog.info(tag, "TCPing 结果：${results.size} 个，开始写入数据库")
-        
-        // 更新数据库
+        Log.d(tag, "Got ${rawResults.size} test results")
+        RuntimeLog.info(tag, "TCPing 结果：${rawResults.size} 个，开始写入数据库")
+        val (results, massTimeout) = applyMassTimeoutGuard(rawResults)
+
+        // 更新数据库（未知结果不写库，见 recordLatencyResults）
         recordLatencyResults(results)
         RuntimeLog.info(tag, "TCPing 写库完成")
         val skippedCount = results.count { it.configurationError != null }
-        if (skippedCount > 0) _error.value = "已跳过 $skippedCount 个配置不兼容的节点，其余节点已完成 TCPing"
+        val inconclusiveCount = results.count { it.isInconclusive }
+        val messages = mutableListOf<String>()
+        if (massTimeout) {
+            messages += "整组节点全部超时，疑似当前网络/运营商问题（移动网常见），已保留原有节点状态未标不可用；可换 Wi-Fi 或改用 URL Test 复测"
+        }
+        if (inconclusiveCount > 0 && !massTimeout) {
+            messages += "$inconclusiveCount 个节点结果未知（UDP 协议不适用 TCPing，或 DNS/网络异常），未更新其状态，建议用 URL Test 测 UDP 节点"
+        }
+        if (skippedCount > 0) messages += "已跳过 $skippedCount 个配置不兼容的节点"
+        if (messages.isNotEmpty()) _error.value = messages.joinToString("；")
+    }
+
+    /** 读取 ClashAPI /proxies 原始响应，用于判断哪些节点在当前配置内。失败返回 null。 */
+    private fun fetchClashProxiesBody(clashApiPort: Int): String? = try {
+        val conn = java.net.URL("http://127.0.0.1:$clashApiPort/proxies")
+            .openConnection() as java.net.HttpURLConnection
+        conn.connectTimeout = 3000
+        conn.readTimeout = 3000
+        // ClashAPI 已启用 secret：不带 Authorization 会 401 恒返回 null，
+        // 导致已连接时整组测速误判“配置内无节点”。
+        conn.setRequestProperty(
+            "Authorization",
+            org.example.fireflyvpn.util.ClashApiSecret.authorizationHeader()
+        )
+        try {
+            if (conn.responseCode == 200) {
+                conn.inputStream.bufferedReader().readText()
+            } else {
+                Log.w(tag, "ClashAPI /proxies HTTP ${conn.responseCode}")
+                null
+            }
+        } finally {
+            conn.disconnect()
+        }
+    } catch (e: Exception) {
+        Log.w(tag, "ClashAPI /proxies failed: ${e.message}")
+        null
+    }
+
+    /**
+     * 底层物理网络是否只有移动数据（无 Wi-Fi/以太网）。
+     * VPN 已连接时 activeNetwork 是 tun，必须看非 VPN 网络。
+     */
+    private fun isCellularOnlyUnderlying(): Boolean = try {
+        val cm = getApplication<Application>()
+            .getSystemService(android.content.Context.CONNECTIVITY_SERVICE)
+            as android.net.ConnectivityManager
+        var hasCellular = false
+        var hasWifiOrEthernet = false
+        @Suppress("DEPRECATION")
+        for (network in cm.allNetworks) {
+            val caps = cm.getNetworkCapabilities(network) ?: continue
+            if (!caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            ) continue
+            when {
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) ->
+                    hasWifiOrEthernet = true
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) ->
+                    hasCellular = true
+            }
+        }
+        hasCellular && !hasWifiOrEthernet
+    } catch (e: Exception) {
+        Log.w(tag, "Failed to detect underlying network type: ${e.message}")
+        false
+    }
+
+    /**
+     * 移动数据自适应测速参数：运营商 NAT/限速对突发并发连接敏感，
+     * 且移动网 RTT 抖动大。纯移动网时降低并发、放宽超时（在用户设置基础上
+     * ×1.5 并封顶），避免整组误判超时；Wi-Fi 下保持用户设置原样。
+     */
+    private fun adaptiveTestParams(
+        baseTimeoutMs: Long,
+        baseConcurrency: Int,
+        cellularTimeoutCapMs: Long,
+        cellularConcurrencyCap: Int
+    ): Pair<Long, Int> {
+        if (!isCellularOnlyUnderlying()) return baseTimeoutMs to baseConcurrency
+        val timeoutMs = (baseTimeoutMs * 3 / 2).coerceAtMost(cellularTimeoutCapMs)
+            .coerceAtLeast(baseTimeoutMs)
+        val concurrency = baseConcurrency.coerceAtMost(cellularConcurrencyCap).coerceAtLeast(1)
+        RuntimeLog.info(
+            tag,
+            "移动数据测速自适应：超时 ${baseTimeoutMs}ms→${timeoutMs}ms，并发 $baseConcurrency→$concurrency"
+        )
+        return timeoutMs to concurrency
+    }
+
+    /**
+     * 整组超时守卫：一组节点（≥8 个可判定结果）无一成功且 ≥90% 为超时类失败时，
+     * 更可能是当前网络/运营商问题（移动网封锁非 443 端口、NAT 限速、IPv6-only
+     * 路由异常等），而非全部节点同时死亡。此时把超时结果改为未知、不写库，
+     * 保留节点原有状态；端口拒绝/配置错误等确凿失败仍正常记录。
+     * 返回 (处理后结果, 是否触发守卫)。
+     */
+    private fun applyMassTimeoutGuard(
+        results: List<LatencyTester.LatencyResult>
+    ): Pair<List<LatencyTester.LatencyResult>, Boolean> {
+        val conclusive = results.filter { !it.isInconclusive && it.configurationError == null }
+        if (conclusive.size < 8) return results to false
+        if (conclusive.any { it.isAvailable }) return results to false
+        val timeoutCount = conclusive.count { it.timedOut }
+        if (timeoutCount * 10 < conclusive.size * 9) return results to false
+        RuntimeLog.warn(
+            tag,
+            "整组超时守卫触发：${conclusive.size} 个可判定结果中 $timeoutCount 个超时且无一成功，" +
+                "疑似网络问题，超时结果不写库"
+        )
+        return results.map { result ->
+            if (result.timedOut && !result.isInconclusive) {
+                result.copy(isInconclusive = true)
+            } else {
+                result
+            }
+        } to true
     }
 
     private suspend fun recordRejectedNodes(rejected: List<RejectedNode>) {
@@ -1414,10 +1611,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun recordLatencyResults(results: List<LatencyTester.LatencyResult>) = withContext(Dispatchers.IO) {
+        // 未知结果（不在当前配置/UDP 不适用/API 无响应/DNS 异常/整组超时守卫）
+        // 绝不写库：不能标不可用，也不能覆盖此前已知的延迟与可用状态。
+        val persistable = results.filterNot { it.isInconclusive }
+        val inconclusiveCount = results.size - persistable.size
+        if (inconclusiveCount > 0) {
+            RuntimeLog.info(tag, "跳过 $inconclusiveCount 个未知测速结果，不写库")
+        }
         // One Room invalidation for a completed batch, instead of reloading every group for each row.
         val testedAt = System.currentTimeMillis()
         database.withTransaction {
-            results.forEach { result ->
+            persistable.forEach { result ->
                 nodeDao.updateLatency(result.nodeId, result.latency, result.isAvailable, testedAt)
                 if (result.configurationError != null) {
                     nodeDao.updateAutoTestStatus(result.nodeId, false, "CONFIG_FAILED", testedAt)
@@ -1426,7 +1630,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-        val rejectedCount = results.count { it.configurationError != null }
+        val rejectedCount = persistable.count { it.configurationError != null }
         if (rejectedCount > 0) RuntimeLog.warn(tag, "Skipped $rejectedCount incompatible nodes in latency results")
     }
 
@@ -1676,13 +1880,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             settingsRepository.setSelectedNodeId(node.id)
             RuntimeLog.info(tag, "Selected node changed: source=${node.source}, type=${node.type}")
-            
-            // If VPN is connected, restart to switch to new node
-            if (vpnState.value == VpnState.CONNECTED) {
-                // Notify user (Optional)
-                Log.i(tag, "Restarting VPN to apply new Node: ${node.name}")
-                RuntimeLog.info(tag, "Restarting VPN after node selection")
-                ServiceManager.startVpn(getApplication(), node, proxyMode.value)
+
+            when (vpnState.value) {
+                VpnState.CONNECTED -> {
+                    pendingNodeSwitch = null
+                    Log.i(tag, "Restarting VPN to apply new Node: ${node.name}")
+                    RuntimeLog.info(tag, "Restarting VPN after node selection")
+                    ServiceManager.startVpn(getApplication(), node, proxyMode.value)
+                }
+                VpnState.CONNECTING, VpnState.DISCONNECTING -> {
+                    // 此前这里直接吞掉切换：旧节点连上后选中项与实际连接不一致，
+                    // 用户以为已切换。改为排队：当前连接流程结束后自动切到新节点，
+                    // 并明确反馈。连续点选以最后一次为准。
+                    pendingNodeSwitch = node
+                    _error.value = "正在${if (vpnState.value == VpnState.CONNECTING) "连接" else "断开"}，完成后将切换到：${node.getDisplayName()}"
+                    RuntimeLog.info(tag, "Node switch queued during ${vpnState.value}: ${node.name}")
+                    ensurePendingNodeSwitchWatcher()
+                }
+                VpnState.DISCONNECTED -> {
+                    pendingNodeSwitch = null
+                }
+            }
+        }
+    }
+
+    private fun ensurePendingNodeSwitchWatcher() {
+        if (pendingNodeSwitchJob?.isActive == true) return
+        pendingNodeSwitchJob = viewModelScope.launch {
+            val finalState = vpnState.first {
+                it == VpnState.CONNECTED || it == VpnState.DISCONNECTED
+            }
+            val pending = pendingNodeSwitch
+            pendingNodeSwitch = null
+            pendingNodeSwitchJob = null
+            if (pending == null) return@launch
+            // 用户在此期间又改了选中项，则以最新选中为准，不再执行旧排队
+            if (settingsRepository.selectedNodeId.first() != pending.id) return@launch
+            when (finalState) {
+                VpnState.CONNECTED -> {
+                    if (ServiceManager.currentNode.value?.id == pending.id) {
+                        _error.value = "已连接：${pending.getDisplayName()}"
+                    } else {
+                        _error.value = "正在切换到：${pending.getDisplayName()}"
+                        RuntimeLog.info(tag, "Applying queued node switch: ${pending.name}")
+                        ServiceManager.startVpn(getApplication(), pending, proxyMode.value)
+                    }
+                }
+                else -> {
+                    // 连接失败/被手动断开：不擅自重连，只保留选中并告知用户
+                    _error.value = "连接未完成，已选中：${pending.getDisplayName()}，可手动连接"
+                }
             }
         }
     }
@@ -1730,8 +1977,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     onResult(false, "请至少添加一个订阅链接")
                     return@launch
                 }
-                normalizedUrls.any { !it.startsWith("http://", true) && !it.startsWith("https://", true) } -> {
-                    onResult(false, "订阅链接仅支持 http 或 https")
+                normalizedUrls.any { !it.startsWith("https://", true) } -> {
+                    onResult(false, "订阅链接仅支持 https（HTTP 明文订阅不安全，已拒绝）")
                     return@launch
                 }
                 normalizedUserAgent.length > 256 || normalizedUserAgent.any { it.code !in 32..126 } -> {
@@ -2553,6 +2800,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun acceptUserAgreement() {
         viewModelScope.launch {
             settingsRepository.setUserAgreementAccepted(true)
+        }
+    }
+
+    fun acknowledgePublicNodeRisk() {
+        viewModelScope.launch {
+            settingsRepository.setPublicNodeRiskAcknowledged(true)
+        }
+    }
+
+    fun setUsageReportEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.setUsageReportEnabled(enabled)
         }
     }
 
@@ -3413,11 +3672,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun selectNodesForAutoTest(allNodes: List<Node>, config: AutoTestConfig): List<Node> {
         val limit = config.nodeLimit.coerceAtLeast(1)
+        // 移动数据下运营商常封锁/限速非 443 端口与 UDP：自动测试名额有限时
+        // 优先纳入 443/8443 的 TCP 节点，提高移动网择优成功率（稳定排序，
+        // 不改变同档节点的原有顺序）。Wi-Fi 下保持原顺序。
+        val ordered = if (isCellularOnlyUnderlying()) {
+            allNodes.sortedBy { node ->
+                when {
+                    node.port == 443 || node.port == 8443 -> 0
+                    node.type == NodeType.HYSTERIA2 || node.type == NodeType.TUIC ||
+                        node.type == NodeType.WIREGUARD -> 2
+                    else -> 1
+                }
+            }
+        } else {
+            allNodes
+        }
         if (!config.byRegion) {
-            return allNodes.take(limit)
+            return ordered.take(limit)
         }
 
-        return allNodes
+        return ordered
             .groupBy { resolveRegionBucket(it) }
             .values
             .flatMap { regionNodes -> regionNodes.take(limit) }

@@ -1,7 +1,6 @@
 package org.example.fireflyvpn.network
 
 import android.content.Context
-import android.os.Build
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
@@ -118,6 +117,8 @@ internal object FireflyV2ResponseParser {
         "device_banned" -> "此设备已被停用"
         "device_revoked" -> "此设备已被撤销"
         "device_conflict" -> "设备身份与服务端记录冲突"
+        "device_rebind_requires_reset" ->
+            "设备凭据已失效且无法证明所有权，需走重置流程（尚未开放），请联系维护者重置设备"
         "subscription_not_found" -> "订阅不存在"
         "subscription_unavailable", "upstream_failed" -> "订阅暂时不可用"
         "unsupported_crypto_version" -> "服务端不支持当前 Crypto V2 版本"
@@ -127,7 +128,14 @@ internal object FireflyV2ResponseParser {
     }
 }
 
-/** 对接 Firefly Edge `/api/v2` 的匿名设备注册、目录和 Crypto V2 安全下发。 */
+/**
+ * 对接 Firefly Edge `/api/v2` 的匿名设备注册、目录和 Crypto V2 安全下发。
+ *
+ * 未完成（标注）：无证书 pinning，依赖系统 CA 信任链；后端域名/证书
+ * 轮换策略未定前不硬编码 pin（错误 pin 会全量断连）。现有防护：HTTPS、
+ * Crypto V2 挑战-响应绑定、响应时效（issuedAt/expiresAt）与服务端
+ * 重放 nonce；pinning 待域名与备用 pin 策略确定后落地。
+ */
 class FireflySubscriptionClient(context: Context, clientOverride: OkHttpClient? = null) {
     private val deviceKeyManager = DeviceKeyManager(context)
     private val identityManager = DeviceIdentityManager(context)
@@ -286,9 +294,9 @@ class FireflySubscriptionClient(context: Context, clientOverride: OkHttpClient? 
                 rotateServerKey(url, userAgent, deviceId, token)
             } catch (error: FireflyApiException) {
                 if (error.statusCode != 401) throw error
-                // Android backup/restore may retain an encrypted token payload after its
-                // Keystore key is gone. Discard that unusable credential and let enroll
-                // rebind the newly generated public key.
+                // Token 已被服务端拒绝（轮换/撤销）。清掉无效 token；
+                // 随后 enroll 若设备已存在将因无旧凭据证明被要求重置
+                // （device_rebind_requires_reset），不再无凭据重绑。
                 tokenStorage.clear()
             }
         }
@@ -358,16 +366,38 @@ class FireflySubscriptionClient(context: Context, clientOverride: OkHttpClient? 
         client.newCall(request).execute().use { response ->
             HttpExchange(
                 statusCode = response.code,
-                body = response.body?.string().orEmpty(),
+                body = readBoundedBody(response.body),
                 challenge = challenge
             )
         }
+
+    /** 流式限长读取（目录/Crypto V2 信封），防超大响应耗尽内存。 */
+    private fun readBoundedBody(body: okhttp3.ResponseBody?): String {
+        if (body == null) return ""
+        if (body.contentLength() > MAX_RESPONSE_BYTES) {
+            throw IOException("服务端响应过大")
+        }
+        val charset = body.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
+        val output = java.io.ByteArrayOutputStream()
+        body.byteStream().use { input ->
+            val buffer = ByteArray(16 * 1024)
+            var total = 0L
+            while (true) {
+                val count = input.read(buffer)
+                if (count == -1) break
+                total += count
+                if (total > MAX_RESPONSE_BYTES) throw IOException("服务端响应过大")
+                output.write(buffer, 0, count)
+            }
+        }
+        return output.toString(charset.name())
+    }
 
     private fun enroll(url: HttpUrl, userAgent: String, deviceId: String, existingToken: String?): String {
         val json = JSONObject()
             .put("deviceId", deviceId)
             .put("platform", "android")
-            .put("deviceName", Build.MODEL.take(80))
+            .put("deviceName", "android") // 不上报机型：固定匿名值，避免设备指纹
             .put("publicKey", deviceKeyManager.getPublicKeySpkiBase64Url())
             .put("cryptoVersion", CryptoV2Protocol.VERSION)
             .toString()
@@ -385,9 +415,10 @@ class FireflySubscriptionClient(context: Context, clientOverride: OkHttpClient? 
     }
 
     /**
-     * Recovers the case where this installation has no usable token but its local public key
-     * happens to equal the key already stored by the server. A fresh key makes the backend's
-     * reinstall rebind path unambiguous; the stable hardware-derived device ID is unchanged.
+     * 设备已存在但 token 无效时不再删密钥重试：服务端要求旧 token 作为
+     * 重绑所有权证明（P0），换新密钥无凭据重绑会被拒绝，删密钥只会
+     * 销毁仅剩的旧凭据。保留本地密钥/token，明确提示需重置流程
+     * （尚未开放，需维护者带外重置）。
      */
     private fun enrollWithCredentialRecovery(
         url: HttpUrl,
@@ -399,12 +430,12 @@ class FireflySubscriptionClient(context: Context, clientOverride: OkHttpClient? 
             return enroll(url, userAgent, deviceId, existingToken)
         } catch (error: FireflyApiException) {
             if (error.statusCode != 401) throw error
+            throw FireflyApiException(
+                403,
+                "device_rebind_requires_reset",
+                "设备凭据已失效且无法证明所有权，需走重置流程（尚未开放），请联系维护者重置设备"
+            )
         }
-
-        tokenStorage.clear()
-        deviceKeyManager.deleteKey()
-        deviceKeyManager.ensureKeyPair()
-        return enroll(url, userAgent, deviceId, existingToken = null)
     }
 
     private fun rotateServerKey(url: HttpUrl, userAgent: String, deviceId: String, token: String) {
@@ -459,6 +490,8 @@ class FireflySubscriptionClient(context: Context, clientOverride: OkHttpClient? 
                     "account_banned" -> "此匿名账号已被停用"
                     "account_deleted" -> "此匿名账号已被删除"
                     "device_revoked" -> "此设备已被撤销"
+                    "device_rebind_requires_reset" ->
+                        "设备凭据已失效且无法证明所有权，需走重置流程（尚未开放），请联系维护者重置设备"
                     else -> "此设备已被停用"
                 }
                 409 -> "设备身份与服务端记录冲突"
@@ -482,6 +515,8 @@ class FireflySubscriptionClient(context: Context, clientOverride: OkHttpClient? 
 
     private companion object {
         const val CLIENT_CATALOG_PATH = "/api/v2/subscriptions"
+        // 后端合并订阅上限 2 MiB，Crypto V2 信封 base64 膨胀后仍远低于此。
+        const val MAX_RESPONSE_BYTES: Long = 8L * 1024 * 1024
         val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 }

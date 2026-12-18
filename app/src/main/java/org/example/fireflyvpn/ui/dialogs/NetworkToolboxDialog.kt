@@ -90,7 +90,9 @@ private fun NetworkToolboxContent(
         Spacer(modifier = Modifier.height(8.dp))
 
         Text(
-            text = "点击卡片后会使用系统浏览器打开对应站点",
+            text = "点击卡片后会使用系统浏览器打开对应站点。第三方检测站点能看到" +
+                "访问来源 IP（未连 VPN 时为真实 IP，连 VPN 时为节点出口 IP），" +
+                "并可能记录浏览器指纹；检测结果也请勿随意分享。",
             fontSize = 12.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.fillMaxWidth(),

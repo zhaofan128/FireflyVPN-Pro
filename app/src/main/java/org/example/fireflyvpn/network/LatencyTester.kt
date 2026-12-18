@@ -3,6 +3,8 @@ package org.example.fireflyvpn.network
 import android.util.Log
 import kotlinx.coroutines.*
 import org.example.fireflyvpn.data.model.Node
+import org.example.fireflyvpn.data.model.NodeType
+import org.example.fireflyvpn.util.ClashApiSecret
 import org.example.fireflyvpn.util.NodeCompatibility
 import org.example.fireflyvpn.util.RuntimeLog
 import java.net.HttpURLConnection
@@ -25,8 +27,39 @@ class LatencyTester {
         val nodeId: String,
         val latency: Int,
         val isAvailable: Boolean,
-        val configurationError: String? = null
+        val configurationError: String? = null,
+        /**
+         * 结果未知（UDP 节点不适用 TCPing、节点不在当前 ClashAPI 配置中、
+         * ClashAPI 本身无响应、DNS/本地网络异常等）。未知结果禁止写库，
+         * 不能把节点标为不可用，也不能覆盖此前已知的延迟。
+         */
+        val isInconclusive: Boolean = false,
+        /** 是否为超时类失败（区别于端口拒绝/配置错误），供“整组超时疑似网络问题”守卫使用。 */
+        val timedOut: Boolean = false
     )
+
+    /**
+     * 纯 UDP 协议没有 TCP 端口可探：Hysteria2/TUIC/WireGuard 必然 TCPing 超时，
+     * 之前会被整组误标不可用。VLESS/VMess/Trojan 的 quic 传输、SS 的 network=udp 同理。
+     */
+    private fun isUdpOnlyNode(node: Node): Boolean {
+        if (node.type == NodeType.HYSTERIA2 || node.type == NodeType.TUIC ||
+            node.type == NodeType.WIREGUARD
+        ) return true
+        val link = node.getRawLinkPlain()
+        if (Regex("[?&](type|network|transport)=quic(&|#|$)", RegexOption.IGNORE_CASE)
+                .containsMatchIn(link)
+        ) return true
+        if (node.type == NodeType.SHADOWSOCKS &&
+            Regex("[?&]network=udp(&|#|$)", RegexOption.IGNORE_CASE).containsMatchIn(link)
+        ) return true
+        return false
+    }
+
+    private fun udpSkipResult(node: Node): LatencyResult {
+        Log.d(tag, "<<< TCPing SKIP (UDP protocol): ${node.name} (${node.type})")
+        return LatencyResult(node.id, -1, node.isAvailable, isInconclusive = true)
+    }
     
     // ==================== TCPing (Socket) ====================
     
@@ -35,38 +68,87 @@ class LatencyTester {
      * 如果连接成功或被拒绝(RST)，都视为网络连通
      */
     private suspend fun testNodeSimple(node: Node, timeoutMs: Long): LatencyResult {
-        return try {
-            Log.d(tag, ">>> TCPing: ${node.name} (${node.server}:${node.port})")
-            
-            val start = System.currentTimeMillis()
-            val socket = java.net.Socket()
-            
-            try {
-                socket.connect(java.net.InetSocketAddress(node.server, node.port), timeoutMs.toInt())
-                
-                val elapsed = (System.currentTimeMillis() - start).toInt() 
-                val finalLatency = if (elapsed < 1) 1 else elapsed
-                
-                Log.d(tag, "<<< TCPing OK: ${node.name}, ${finalLatency}ms")
-                LatencyResult(node.id, finalLatency, true)
-                
-            } catch (e: java.net.ConnectException) {
-                // 端口被 RST/refused 只说明主机可达，代理服务并未在该端口运行，
-                // 之前把它视为“可用”会把死节点标成绿色并参与自动择优。
-                Log.w(tag, "<<< TCPing REFUSED (Unavailable): ${node.name}, ${e.message}")
-                LatencyResult(node.id, -2, false)
-            } finally {
-                runCatching { socket.close() }
-            }
-            
-        } catch (e: java.net.SocketTimeoutException) {
-            Log.w(tag, "<<< TCPing TIMEOUT: ${node.name}")
-            LatencyResult(node.id, -2, false)
+        Log.d(tag, ">>> TCPing: ${node.name} (${node.server}:${node.port})")
+        val budgetMs = timeoutMs.coerceAtLeast(500L)
+        val deadline = System.currentTimeMillis() + budgetMs
+
+        // 先解析全部地址再逐个尝试：移动网双栈下 DNS 常把不可达的 IPv6 排在前面，
+        // 只连第一个地址会把 v4 正常的节点整组误判超时。DNS 失败多为本地网络/
+        // 运营商解析问题（污染、IPv6-only+DNS64 异常），标未知不写库。
+        val addresses = try {
+            java.net.InetAddress.getAllByName(node.server).distinct()
+        } catch (e: java.net.UnknownHostException) {
+            Log.w(tag, "<<< TCPing DNS FAILED (inconclusive): ${node.name}, ${e.message}")
+            return LatencyResult(node.id, -1, node.isAvailable, isInconclusive = true)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(tag, "<<< TCPing FAILED: ${node.name}, error=${e.message}")
-            LatencyResult(node.id, -2, false)
+            Log.w(tag, "<<< TCPing RESOLVE FAILED (inconclusive): ${node.name}, ${e.message}")
+            return LatencyResult(node.id, -1, node.isAvailable, isInconclusive = true)
+        }
+        if (addresses.isEmpty()) {
+            return LatencyResult(node.id, -1, node.isAvailable, isInconclusive = true)
+        }
+
+        var sawTimeout = false
+        var sawRefused = false
+        var sawUnreachable = false
+        for ((index, address) in addresses.withIndex()) {
+            val remainingMs = deadline - System.currentTimeMillis()
+            if (remainingMs <= 0) {
+                sawTimeout = true
+                break
+            }
+            // 给后续地址留出预算，避免第一个地址吃掉全部超时。
+            val attemptTimeoutMs = if (index == addresses.lastIndex) remainingMs
+            else maxOf(700L, remainingMs / (addresses.size - index)).coerceAtMost(remainingMs)
+            val socket = java.net.Socket()
+            try {
+                val connectStart = System.currentTimeMillis()
+                socket.connect(
+                    java.net.InetSocketAddress(address, node.port),
+                    attemptTimeoutMs.toInt()
+                )
+                val elapsed = (System.currentTimeMillis() - connectStart).toInt()
+                val finalLatency = if (elapsed < 1) 1 else elapsed
+                Log.d(tag, "<<< TCPing OK: ${node.name}, ${finalLatency}ms via $address")
+                return LatencyResult(node.id, finalLatency, true)
+            } catch (e: java.net.ConnectException) {
+                // 端口被 RST/refused 只说明主机可达，代理服务并未在该端口运行，
+                // 之前把它视为“可用”会把死节点标成绿色并参与自动择优。
+                sawRefused = true
+                Log.w(tag, "<<< TCPing REFUSED: ${node.name} via $address, ${e.message}")
+            } catch (e: java.net.SocketTimeoutException) {
+                sawTimeout = true
+                Log.w(tag, "<<< TCPing TIMEOUT: ${node.name} via $address")
+            } catch (e: java.net.NoRouteToHostException) {
+                // 本地无路由（移动网切换/IPv6-only 无 NAT64 等），与节点无关，标未知。
+                sawUnreachable = true
+                Log.w(tag, "<<< TCPing NO ROUTE (inconclusive): ${node.name} via $address")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val message = e.message.orEmpty()
+                if (message.contains("Network is unreachable", ignoreCase = true) ||
+                    message.contains("No route to host", ignoreCase = true)
+                ) {
+                    sawUnreachable = true
+                    Log.w(tag, "<<< TCPing UNREACHABLE (inconclusive): ${node.name}, $message")
+                } else {
+                    sawTimeout = true
+                    Log.e(tag, "<<< TCPing FAILED: ${node.name}, error=$message")
+                }
+            } finally {
+                runCatching { socket.close() }
+            }
+        }
+
+        return when {
+            // 全部地址都被拒绝：主机可达但端口无服务，确凿不可用。
+            sawRefused && !sawTimeout && !sawUnreachable ->
+                LatencyResult(node.id, -2, false)
+            sawTimeout -> LatencyResult(node.id, -2, false, timedOut = true)
+            else -> LatencyResult(node.id, -1, node.isAvailable, isInconclusive = true)
         }
     }
     
@@ -93,8 +175,11 @@ class LatencyTester {
                 semaphore.acquire()
                 try {
                     val failure = rejected[node.id]
-                    val result = if (failure == null) testNodeSimple(node, timeoutMs.coerceAtLeast(500L))
-                    else LatencyResult(node.id, -1, false, failure.reason)
+                    val result = when {
+                        failure != null -> LatencyResult(node.id, -1, false, failure.reason)
+                        isUdpOnlyNode(node) -> udpSkipResult(node)
+                        else -> testNodeSimple(node, timeoutMs.coerceAtLeast(500L))
+                    }
                     val current = completedCount.incrementAndGet()
                     onProgress?.invoke(current, totalCount)
                     result
@@ -116,8 +201,11 @@ class LatencyTester {
         timeoutMs: Long = org.example.fireflyvpn.AppConfig.TCPING_TEST_TIMEOUT
     ): LatencyResult = withContext(Dispatchers.IO) {
         val failure = NodeCompatibility.checkStructure(node)
-        if (failure == null) testNodeSimple(node, timeoutMs)
-        else LatencyResult(node.id, -1, false, failure.reason)
+        when {
+            failure != null -> LatencyResult(node.id, -1, false, failure.reason)
+            isUdpOnlyNode(node) -> udpSkipResult(node)
+            else -> testNodeSimple(node, timeoutMs)
+        }
     }
     
     // ==================== URL Test (ClashAPI) ====================
@@ -149,6 +237,7 @@ class LatencyTester {
             connection.connectTimeout = timeout + 1000
             connection.readTimeout = timeout + 1000
             connection.requestMethod = "GET"
+            connection.setRequestProperty("Authorization", ClashApiSecret.authorizationHeader())
             
             try {
                 val responseCode = connection.responseCode
@@ -166,19 +255,30 @@ class LatencyTester {
                             shouldRetry = false
                         )
                     } else {
+                        // 200 但无有效 delay：核心响应异常，不能据此判节点死。
                         Log.w(tag, "<<< URL Test invalid delay: ${node.name}, response=$responseBody")
                         UrlTestAttemptResult(
-                            result = LatencyResult(node.id, -2, false),
+                            result = LatencyResult(node.id, -1, node.isAvailable, isInconclusive = true),
                             shouldRetry = false
                         )
                     }
                 } else {
                     val errorBody = try { connection.errorStream?.bufferedReader()?.readText() } catch (e: Exception) { null }
                     Log.w(tag, "<<< URL Test HTTP $responseCode: ${node.name}, error=$errorBody")
-                    UrlTestAttemptResult(
-                        result = LatencyResult(node.id, -2, false),
-                        shouldRetry = responseCode == 503 || responseCode == 504
-                    )
+                    when (responseCode) {
+                        // 503/504 是核心对该出站的真实延迟测试失败（节点在配置内），可判不可用。
+                        503, 504 -> UrlTestAttemptResult(
+                            result = LatencyResult(node.id, -2, false, timedOut = true),
+                            shouldRetry = true
+                        )
+                        // 404=节点不在当前 sing-box 配置中（已连接时配置只有当前节点，
+                        // 整组测试其余节点必然 404）；其余 4xx/5xx 是 API/核心问题。
+                        // 这些都与节点本身无关，标未知、禁止写库标死。
+                        else -> UrlTestAttemptResult(
+                            result = LatencyResult(node.id, -1, node.isAvailable, isInconclusive = true),
+                            shouldRetry = responseCode >= 500
+                        )
+                    }
                 }
             } finally {
                 connection.disconnect()
@@ -186,9 +286,11 @@ class LatencyTester {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(tag, "<<< URL Test FAILED: ${node.name}, error=${e.message}")
+            // 连不上本机 ClashAPI（引擎已退出/端口被占）或读超时：是测速通道问题，
+            // 不是节点问题。标未知，避免引擎一死整组节点被写成不可用。
+            Log.e(tag, "<<< URL Test API FAILED (inconclusive): ${node.name}, error=${e.message}")
             UrlTestAttemptResult(
-                result = LatencyResult(node.id, -2, false),
+                result = LatencyResult(node.id, -1, node.isAvailable, isInconclusive = true),
                 shouldRetry = true
             )
         }
@@ -201,7 +303,7 @@ class LatencyTester {
         timeoutMs: Long,
         retryCount: Int
     ): LatencyResult = withContext(Dispatchers.IO) {
-        var lastResult = LatencyResult(node.id, -2, false)
+        var lastResult = LatencyResult(node.id, -1, node.isAvailable, isInconclusive = true)
         repeat(retryCount.coerceAtLeast(0) + 1) { attempt ->
             val attemptResult = urlTestNodeOnce(node, clashApiPort, targetUrl, timeoutMs)
             lastResult = attemptResult.result
@@ -215,7 +317,7 @@ class LatencyTester {
     
     /**
      * 批量 URL Test - 并发执行 (通过 ClashAPI)
-     * @param clashApiPort ClashAPI 端口 (VPN=9090, 无头=19090)
+     * @param clashApiPort ClashAPI 端口 (已连接且只测配置内节点=9090, 无头整组=19090)
      */
     suspend fun urlTestAllNodes(
         nodes: List<Node>,

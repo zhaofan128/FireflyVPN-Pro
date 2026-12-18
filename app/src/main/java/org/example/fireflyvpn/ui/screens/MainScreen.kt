@@ -24,7 +24,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.launch
+import androidx.compose.runtime.saveable.rememberSaveable
+import org.example.fireflyvpn.data.local.AppDatabase
 import org.example.fireflyvpn.data.model.ProxyMode
+import org.example.fireflyvpn.data.model.isBuiltInSubscriptionGroup
 import org.example.fireflyvpn.data.model.Node
 import org.example.fireflyvpn.data.model.VpnState
 import org.example.fireflyvpn.ui.components.*
@@ -69,6 +72,7 @@ fun MainScreen(
     val infoDialogMessage by viewModel.infoDialogMessage.collectAsState()
     val isAutoSelecting by viewModel.isAutoSelecting.collectAsState()
     val isUserAgreementAccepted by viewModel.isUserAgreementAccepted.collectAsState()
+    val publicNodeRiskAcknowledged by viewModel.publicNodeRiskAcknowledged.collectAsState()
     val showStartupDefaultTestChoiceDialog by viewModel.showStartupDefaultTestChoiceDialog.collectAsState()
     
     // UI状态
@@ -79,6 +83,20 @@ fun MainScreen(
     var showQuickModePicker by remember { mutableStateOf(false) }
     var showTestPreferPanelPage by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
+    // 首次连接内置/公共节点（含自动择优可能落到公共节点）前的风险确认
+    var pendingPublicRiskConnect by remember { mutableStateOf<(() -> Unit)?>(null) }
+    // 数据库隔离重建待提示（AppDatabase.consumeRecoveryNotice 返回备份名，
+    // 空串=有重建但无备份文件，null=无待提示）。MainViewModel 构造时已
+    // 同步打开数据库，此处 consume 不会抢在隔离重建写标志之前。
+    // rememberSaveable 防旋转重建时标志已被取走、弹窗却没被用户看到。
+    var databaseRecoveryBackup by rememberSaveable { mutableStateOf<String?>(null) }
+    var databaseRecoveryChecked by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        if (!databaseRecoveryChecked) {
+            databaseRecoveryBackup = AppDatabase.consumeRecoveryNotice(context)
+            databaseRecoveryChecked = true
+        }
+    }
     
     // 流量统计
     val uploadSpeed by viewModel.uploadSpeed.collectAsState()
@@ -408,9 +426,14 @@ fun MainScreen(
                         } else if (currentNode == null) {
                             showQuickModePicker = true
                         } else {
-                            // 手动连接 (需授权)
-                            onStartVpn {
-                                viewModel.toggleVpn()
+                            // 手动连接 (需授权)；内置/公共节点首次连接先弹风险确认
+                            val connect = { onStartVpn { viewModel.toggleVpn() } }
+                            val isPublicNode = currentNode?.subscriptionGroupId
+                                ?.let(::isBuiltInSubscriptionGroup) == true
+                            if (isPublicNode && !publicNodeRiskAcknowledged) {
+                                pendingPublicRiskConnect = connect
+                            } else {
+                                connect()
                             }
                         }
                     },
@@ -478,6 +501,28 @@ fun MainScreen(
         )
     }
 
+    databaseRecoveryBackup?.let { backupName ->
+        AlertDialog(
+            onDismissRequest = { databaseRecoveryBackup = null },
+            title = { Text("数据已重置") },
+            text = {
+                Text(
+                    if (backupName.isNotBlank()) {
+                        "本地数据库无法打开，已重置为空库。旧数据库已隔离备份为 $backupName，未被删除；" +
+                            "节点与订阅需重新添加/导入。"
+                    } else {
+                        "本地数据库无法打开，已重置为空库，旧数据未能备份；节点与订阅需重新添加/导入。"
+                    }
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { databaseRecoveryBackup = null }) {
+                    Text("知道了")
+                }
+            }
+        )
+    }
+
     if (showQuickModePicker) {
         QuickModePickerDialog(
             modes = preferTestModes,
@@ -485,7 +530,15 @@ fun MainScreen(
             onDismiss = { showQuickModePicker = false },
             onConfirm = { modeId ->
                 showQuickModePicker = false
-                onStartVpn { viewModel.startPreferModeAutoSelectAndConnect(modeId) }
+                // 自动择优可能选中公共节点，首次同样先确认风险
+                val connect = {
+                    onStartVpn { viewModel.startPreferModeAutoSelectAndConnect(modeId) }
+                }
+                if (!publicNodeRiskAcknowledged) {
+                    pendingPublicRiskConnect = connect
+                } else {
+                    connect()
+                }
             }
         )
     }
@@ -774,6 +827,17 @@ fun MainScreen(
         }
     }
     
+    pendingPublicRiskConnect?.let { connect ->
+        PublicNodeRiskDialog(
+            onConfirm = {
+                pendingPublicRiskConnect = null
+                viewModel.acknowledgePublicNodeRisk()
+                connect()
+            },
+            onDismiss = { pendingPublicRiskConnect = null }
+        )
+    }
+
     // 用户协议弹窗 (仅在未同意时显示)
     if (!isUserAgreementAccepted) {
         UserAgreementDialog(

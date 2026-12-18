@@ -1,12 +1,10 @@
 package org.example.fireflyvpn.network
 
 import android.content.Context
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.example.fireflyvpn.AppConfig
@@ -27,8 +25,22 @@ object PublicNodeCatalog {
     const val SOURCE_US = "public-us"
     const val SOURCE_ALL = "public-all"
 
-    private const val REMOTE_TIMEOUT_MS = 4_500L
+    private const val REMOTE_TIMEOUT_MS = 8_000L // 串行镜像的总上限
+    private const val MIRROR_TIMEOUT_MS = 2_500L
     private const val CACHE_TTL_MS = 5 * 60 * 1000L
+
+    // 热更新内容上限（现网文件最大约 18 KiB / 60 行，留足余量）。
+    // 未完成（标注）：节点文件无签名验签——仓库/镜像被攻破时 HTTPS 只能
+    // 保证传输完整，无法证明内容来自维护者。需先建公钥基础设施（离线
+    // 私钥签名 + 客户端内置公钥 + 轮换策略）才能落地，此处不假装已验签。
+    private const val MAX_REMOTE_CHARS = 512 * 1024
+    private const val MAX_NODES_PER_GROUP = 1_000
+    private const val MAX_LINE_CHARS = 4_096
+    private val NODE_LINE_SCHEMES = setOf(
+        "vless", "vmess", "trojan", "hysteria2", "hy2", "anytls", "tuic",
+        "naive", "naive+https", "wireguard", "ss", "socks", "socks5",
+        "socks4", "socks4a", "http", "https"
+    )
 
     private data class GroupSpec(val sourceId: String, val name: String, val assetName: String)
 
@@ -91,25 +103,41 @@ object PublicNodeCatalog {
     ): ParsedFireflySubscriptionGroup? {
         val remoteNodes = runCatching { fetchRemote(spec.assetName, api) }
             .getOrNull()
-            ?.let { parseNodes(parser, it) }
+            ?.let { runCatching { parseNodes(parser, it) }.getOrNull() }
             .orEmpty()
         // 远程文件可能被清空或格式损坏，此时必须回退到 APK 内置节点，
         // 否则该分组会直接消失，表现为“节点越来越少”。
         val nodes = remoteNodes.ifEmpty {
             runCatching { readAsset(context, spec.assetName) }
                 .getOrNull()
-                ?.let { parseNodes(parser, it) }
+                ?.let { runCatching { parseNodes(parser, it) }.getOrNull() }
                 .orEmpty()
         }
         if (nodes.isEmpty()) return null
         return ParsedFireflySubscriptionGroup(sourceId = spec.sourceId, name = spec.name, nodes = nodes)
     }
 
-    private fun parseNodes(parser: SubscriptionParser, content: String) =
+    private fun parseNodes(parser: SubscriptionParser, content: String): List<org.example.fireflyvpn.data.model.Node> {
+        require(content.length <= MAX_REMOTE_CHARS) { "公共节点文件过大" }
+        val lines = content.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+        require(lines.isNotEmpty() && lines.size <= MAX_NODES_PER_GROUP) {
+            "公共节点行数异常: ${lines.size}"
+        }
+        // 格式校验：每行必须是受支持 scheme 的节点链接，拒绝 HTML 错误页/
+        // 注入文本等非节点内容整体入库（任一行不合规即整文件不可信）。
+        require(lines.all { line ->
+            line.length <= MAX_LINE_CHARS &&
+                line.substringBefore("://", "").lowercase() in NODE_LINE_SCHEMES
+        }) { "公共节点文件格式无效" }
         // 入库前用与连接路径相同的结构校验过滤坏节点（如 Reality+WS），不进列表防闪退
-        NodeCompatibility.filterStructure(
+        val nodes = NodeCompatibility.filterStructure(
             parser.parseSubscription(content).distinctBy { it.getRawLinkPlain().trim() }
         ).nodes
+        require(nodes.isNotEmpty() && nodes.size <= MAX_NODES_PER_GROUP) {
+            "公共节点解析结果异常: ${nodes.size}"
+        }
+        return nodes
+    }
 
     private suspend fun fetchRemote(assetName: String, api: ApiService): String? {
         val cached = remoteCache[assetName]
@@ -124,26 +152,29 @@ object PublicNodeCatalog {
     }
 
     /**
-     * 并发请求多个镜像，谁先返回可用内容就用谁，避免被墙镜像拖慢整体刷新。
+     * 串行请求镜像，命中即停（原为多镜像并发竞速）。
+     *
+     * 隐私取舍（标注）：本应用被排除在 Android VPN TUN 之外（见
+     * BoxPlatformInterface.addDisallowedApplication），节点热更新无法经隧道
+     * 发出，真实 IP 对镜像站可见；经代理优先需把更新流量改走核心内部 SOCKS，
+     * 涉及连接状态耦合，暂未落地。先把并发竞速改为串行单请求，减少同一时刻
+     * 向多个第三方镜像暴露真实 IP 的面；代价是首个镜像被墙时多等一个超时。
      */
-    private suspend fun raceRemote(assetName: String, api: ApiService): String? = coroutineScope {
-        val pending = remoteBases.map { base ->
-            async {
+    private suspend fun raceRemote(assetName: String, api: ApiService): String? {
+        // assetName 只来自内部 groups 白名单；镜像基址强制 HTTPS。
+        require(groups.any { it.assetName == assetName }) { "未知公共节点文件: $assetName" }
+        for (base in remoteBases) {
+            require(base.startsWith("https://")) { "公共节点镜像必须使用 HTTPS" }
+            val content = withTimeoutOrNull(MIRROR_TIMEOUT_MS) {
                 runCatching {
                     api.getSubscription("$base/$assetName", AppConfig.HTTP_USER_AGENT)
-                }.getOrNull()?.takeIf { it.contains("://") }
+                }.getOrNull()?.takeIf {
+                    it.length <= MAX_REMOTE_CHARS && it.contains("://")
+                }
             }
-        }.toMutableList()
-        var winner: String? = null
-        while (winner == null && pending.isNotEmpty()) {
-            val (deferred, content) = select<Pair<Deferred<String?>, String?>> {
-                pending.forEach { candidate -> candidate.onAwait { candidate to it } }
-            }
-            pending.remove(deferred)
-            winner = content
+            if (content != null) return content
         }
-        pending.forEach { it.cancel() }
-        winner
+        return null
     }
 
     /** 清空远程节点缓存，供恢复刷新时强制拉取最新节点。 */
@@ -155,5 +186,6 @@ object PublicNodeCatalog {
         context.assets.open("public_nodes/$assetName")
             .bufferedReader(Charsets.UTF_8)
             .use { it.readText() }
+            .also { check(it.length <= MAX_REMOTE_CHARS) { "内置节点文件过大: $assetName" } }
             .ifBlank { throw IOException("内置节点文件为空: $assetName") }
 }

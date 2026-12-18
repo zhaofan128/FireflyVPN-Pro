@@ -61,7 +61,7 @@ Device Token 只在首次注册和凭据轮换成功时返回，服务端只保�
 }
 ```
 
-`platform` 可为 `android`、`windows`、`macos`。`deviceId` 携带客户端硬件身份材料的 SHA-256。首次创建返回 `201` 和 Device Token；已存在设备且公钥相同时必须携带原 Token。卸载重装产生新公钥时，服务端先执行账号/设备封禁检查；状态正常才会原子重新绑定公钥和 Token、返回 `200` 与新 Token，旧 Token 立即失效。请求与响应字段保持不变。
+`platform` 可为 `android`、`windows`、`macos`。`deviceId` 携带客户端硬件身份材料的 SHA-256。首次创建返回 `201` 和 Device Token；已存在设备无论公钥是否相同都必须携带原 Token 作为所有权证明（客户端密钥为 ECDH-only，无旧私钥签名能力）。携带原 Token 且公钥不同时，服务端先执行账号/设备封禁检查，状态正常才会原子重新绑定公钥和 Token、返回 `200` 与新 Token，旧 Token 立即失效；未携带或 Token 无效时返回 `403 device_rebind_requires_reset`，不做任何重绑（卸载重装丢失旧 Token 的重置流程尚未实现，需带外处理）。匿名注册无设备 attestation，仅靠限流提高批量收割成本：enroll 每 IP 10 次/分钟、每设备 6 次/分钟，新建匿名设备每 IP 3 次/分钟。请求与响应字段保持不变。
 
 ## 设备认证接口
 

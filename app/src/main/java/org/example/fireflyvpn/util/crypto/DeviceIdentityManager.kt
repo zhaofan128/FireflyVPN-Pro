@@ -1,119 +1,64 @@
 package org.example.fireflyvpn.util.crypto
 
 import android.content.Context
-import android.media.MediaDrm
-import android.os.Build
-import android.provider.Settings
-import java.util.Locale
-import java.util.UUID
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import java.security.SecureRandom
+
+private val Context.installIdentityDataStore: DataStore<Preferences> by
+    preferencesDataStore(name = "install_identity")
 
 /**
- * Builds the stable Android identity used by the existing Firefly V2 `deviceId` field.
+ * 随机安装 ID（P0-4）：不再由 ANDROID_ID / Widevine / 机型等硬件信号派生，
+ * 改为首次使用时用 SecureRandom 生成并持久化到 DataStore。清除数据或重装
+ * 即得到新 ID，服务端无法跨安装关联同一设备。
  *
- * The public protocol intentionally remains unchanged: callers still receive a lowercase
- * SHA-256 value. Unlike the previous installation seed, the input is derived from device
- * signals so clearing app data or reinstalling the app does not normally create a new ID.
+ * 旧 ID 迁移说明：旧硬件派生 ID 不迁移、不保留——迁移等于继续保留硬件指纹。
+ * 升级后服务端会把本机视为新设备：旧 token 与新 deviceId 不匹配返回 401 后，
+ * 走 FireflySubscriptionClient 现有的恢复注册路径重新 enroll。代价是按旧 ID
+ * 记录的服务端状态（配额/封禁等）不会延续，这是去指纹化的预期取舍。
+ *
+ * 对外格式不变：仍为 64 位小写 SHA-256 hex，服务端校验无需改动。
  */
 class DeviceIdentityManager(context: Context) {
     private val appContext = context.applicationContext
 
     @Volatile
-    private var cachedDeviceId: String? = null
+    private var cachedInstallId: String? = null
 
-    fun getDeviceId(): String = cachedDeviceId ?: synchronized(this) {
-        cachedDeviceId ?: collectSignals()
-            .let(AndroidDeviceIdentity::deviceId)
-            .also { cachedDeviceId = it }
+    fun getDeviceId(): String = cachedInstallId ?: synchronized(this) {
+        cachedInstallId ?: loadOrCreateInstallId().also { cachedInstallId = it }
     }
 
-    private fun collectSignals(): AndroidDeviceIdentitySignals = AndroidDeviceIdentitySignals(
-        androidId = runCatching {
-            Settings.Secure.getString(appContext.contentResolver, Settings.Secure.ANDROID_ID)
-        }.getOrNull(),
-        mediaDrmDeviceId = readWidevineDeviceId(),
-        manufacturer = Build.MANUFACTURER,
-        model = Build.MODEL,
-        device = Build.DEVICE,
-        board = Build.BOARD,
-        hardware = Build.HARDWARE
-    )
-
-    private fun readWidevineDeviceId(): ByteArray? = runCatching {
-        val mediaDrm = MediaDrm(WIDEVINE_UUID)
-        try {
-            mediaDrm.getPropertyByteArray(MediaDrm.PROPERTY_DEVICE_UNIQUE_ID)
-                .takeIf(ByteArray::isNotEmpty)
-        } finally {
-            closeMediaDrm(mediaDrm)
-        }
-    }.getOrNull()
-
-    private fun closeMediaDrm(mediaDrm: MediaDrm) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            mediaDrm.close()
+    // 调用方为同步网络路径（与 BoxPlatformInterface 读设置一致用 runBlocking）。
+    private fun loadOrCreateInstallId(): String = runBlocking {
+        val stored = appContext.installIdentityDataStore.data.first()[INSTALL_ID_KEY]
+        if (InstallIdentity.isValid(stored)) {
+            stored!!
         } else {
-            releaseLegacyMediaDrm(mediaDrm)
+            val created = InstallIdentity.newId()
+            appContext.installIdentityDataStore.edit { it[INSTALL_ID_KEY] = created }
+            created
         }
-    }
-
-    @Suppress("DEPRECATION")
-    private fun releaseLegacyMediaDrm(mediaDrm: MediaDrm) {
-        mediaDrm.release()
     }
 
     private companion object {
-        val WIDEVINE_UUID: UUID = UUID.fromString("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed")
+        val INSTALL_ID_KEY = stringPreferencesKey("install_id")
     }
 }
 
-internal data class AndroidDeviceIdentitySignals(
-    val androidId: String?,
-    val mediaDrmDeviceId: ByteArray?,
-    val manufacturer: String?,
-    val model: String?,
-    val device: String?,
-    val board: String?,
-    val hardware: String?
-)
+internal object InstallIdentity {
+    private val ID_PATTERN = Regex("^[0-9a-f]{64}$")
 
-internal object AndroidDeviceIdentity {
-    fun deviceId(signals: AndroidDeviceIdentitySignals): String =
-        CryptoV2Encoding.sha256Hex(identityMaterial(signals).toByteArray(Charsets.UTF_8))
+    fun isValid(value: String?): Boolean = value != null && ID_PATTERN.matches(value)
 
-    fun identityMaterial(signals: AndroidDeviceIdentitySignals): String {
-        val androidId = normalizeAndroidId(signals.androidId)
-        val mediaDrmId = signals.mediaDrmDeviceId
-            ?.takeIf(ByteArray::isNotEmpty)
-            ?.toLowerHex()
-
-        return if (mediaDrmId != null) {
-            "$mediaDrmId:$androidId"
-        } else {
-            listOf(
-                androidId,
-                normalizeBuildValue(signals.manufacturer),
-                normalizeBuildValue(signals.model),
-                normalizeBuildValue(signals.device),
-                normalizeBuildValue(signals.board),
-                normalizeBuildValue(signals.hardware)
-            ).joinToString("|")
-        }
+    fun newId(random: SecureRandom = SecureRandom()): String {
+        val material = ByteArray(32).also(random::nextBytes)
+        return CryptoV2Encoding.sha256Hex(material)
     }
-
-    private fun normalizeAndroidId(value: String?): String = value
-        ?.trim()
-        ?.lowercase(Locale.ROOT)
-        ?.takeUnless { it.isEmpty() || it == LEGACY_BROKEN_ANDROID_ID }
-        ?: MISSING_VALUE
-
-    private fun normalizeBuildValue(value: String?): String = value
-        ?.trim()
-        ?.lowercase(Locale.ROOT)
-        ?.takeIf(String::isNotEmpty)
-        ?: MISSING_VALUE
-
-    private fun ByteArray.toLowerHex(): String = joinToString("") { byte -> "%02x".format(byte) }
-
-    private const val MISSING_VALUE = "unknown"
-    private const val LEGACY_BROKEN_ANDROID_ID = "9774d56d682e549c"
 }

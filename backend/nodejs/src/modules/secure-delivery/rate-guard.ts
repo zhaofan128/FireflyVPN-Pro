@@ -4,6 +4,7 @@ import { AppError } from "../../foundation/http/errors";
 export type RateLimitAction =
   | "admin_login"
   | "device_enroll"
+  | "device_create"
   | "subscription_content"
   | "rotate_key";
 
@@ -14,7 +15,11 @@ export const RATE_LIMITS: Record<
   Partial<Record<Dimension, number>>
 > = {
   admin_login: { ip: 3 },
-  device_enroll: { ip: 30, deviceId: 6 },
+  // Per-minute caps. Enroll is a rare event (first run / credential
+  // recovery), so these stay low; device_create additionally caps minting
+  // brand-new anonymous accounts per IP (no attestation exists yet).
+  device_enroll: { ip: 10, deviceId: 6 },
+  device_create: { ip: 3 },
   subscription_content: { deviceId: 60 },
   rotate_key: { deviceId: 3 },
 };

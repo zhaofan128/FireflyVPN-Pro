@@ -45,9 +45,15 @@ object AppConfig {
     const val TCPING_TEST_TIMEOUT = 4000L // TCPing 超时（毫秒）
     
     const val URL_TEST_URL = "http://www.gstatic.com/generate_204" // URL Test测试URL
+    // 健康探测经隧道出口轮换发出。第三个为国内可达 204 端点（华为
+    // connectivitycheck）：出口地区封锁/限速 gstatic、cloudflare 时
+    // 仍有可达探测，避免误判节点故障触发反复切换。取舍：国内端点从
+    // 境外出口偶发慢/不可达时只占 1/3 轮换，单次失败不触发恢复
+    // （连续失败阈值 3、成功清零），不会单独造成误切换。
     val VPN_HEALTH_CHECK_URLS = listOf(
         URL_TEST_URL,
-        "https://cp.cloudflare.com/generate_204"
+        "https://cp.cloudflare.com/generate_204",
+        "https://connectivitycheck.platform.hicloud.com/generate_204"
     )
     const val URL_TEST_TIMEOUT = 5000L // URL Test 超时（毫秒）
     const val URL_TEST_RETRY_COUNT = 2 // URL Test 自动重试次数，仅对503/504或异常生效
@@ -66,6 +72,11 @@ object AppConfig {
     const val VPN_DNS_PRIMARY = "8.8.8.8"
     const val VPN_DNS_SECONDARY = "8.8.4.4"
     const val VPN_DNS_CHINA = "223.5.5.5" // 国内 DNS（智能分流模式使用）
+    // 节点服务器域名专用解析：AliDNS DoH(443) 按 IP 直连，避免运营商封
+    // DoT 的 853 端口时域名节点全超时；证书 SAN 为 dns.alidns.com，
+    // 配置中须显式 tls.server_name。仅用于节点域名，不解析普通域名。
+    const val NODE_DOMAIN_DNS_DOH_URL = "https://223.5.5.5/dns-query"
+    const val NODE_DOMAIN_DNS_TLS_SERVER_NAME = "dns.alidns.com"
     const val VPN_HEALTH_CHECK_INTERVAL_MS = 8_000L
     const val VPN_HEALTH_CHECK_INITIAL_DELAY_MS = 6_000L
     const val VPN_HEALTH_CHECK_RETRY_DELAY_MS = 2_000L

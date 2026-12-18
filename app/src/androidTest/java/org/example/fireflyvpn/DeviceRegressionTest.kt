@@ -208,7 +208,7 @@ class DeviceRegressionTest {
                         waitUntil("Clash API ready") {
                             runCatching {
                                 val connection = java.net.URL("http://127.0.0.1:${UrlTestManager.CLASH_API_PORT}/proxies").openConnection() as java.net.HttpURLConnection
-                                try { connection.connectTimeout = 500; connection.readTimeout = 500; connection.responseCode == 200 }
+                                try { connection.connectTimeout = 500; connection.readTimeout = 500; connection.setRequestProperty("Authorization", org.example.fireflyvpn.util.ClashApiSecret.authorizationHeader()); connection.responseCode == 200 }
                                 finally { connection.disconnect() }
                             }.getOrDefault(false)
                         }

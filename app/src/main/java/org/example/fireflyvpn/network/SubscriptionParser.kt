@@ -12,16 +12,23 @@ import android.net.Uri
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Dns
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.io.IOException
+import java.net.InetAddress
 import java.net.URLDecoder
+import java.net.UnknownHostException
+import java.util.concurrent.TimeUnit
 import java.security.MessageDigest
 import org.example.fireflyvpn.util.SingBoxConfigGenerator
 
 /**
  * 订阅解析器 - 解析Base64编码的节点列表
  */
-class SubscriptionParser(context: Context, clientOverride: OkHttpClient? = null) {
+class SubscriptionParser(context: Context, private val clientOverride: OkHttpClient? = null) {
 
     private val appContext = context.applicationContext
     private val gson = Gson()
@@ -31,6 +38,12 @@ class SubscriptionParser(context: Context, clientOverride: OkHttpClient? = null)
     private val fireflySubscriptionClient = FireflySubscriptionClient(context, clientOverride)
 
     private companion object {
+        // 订阅内容上限：防恶意订阅用海量行/节点拖垮解析与入库。
+        const val MAX_CONTENT_CHARS = 4 * 1024 * 1024
+        const val MAX_LINES = 5_000
+        const val MAX_LINE_CHARS = 8_192
+        const val MAX_NODES = 2_000
+
         val SUPPORTED_SCHEMES = listOf(
             "vless", "vmess", "trojan", "hysteria2", "hy2", "anytls", "tuic",
             "naive", "naive+https", "wireguard", "ss", "socks", "socks5",
@@ -50,7 +63,7 @@ class SubscriptionParser(context: Context, clientOverride: OkHttpClient? = null)
                 if (isTrustedFireflyUrl(url)) {
                     fireflySubscriptionClient.fetch(url, userAgent)
                 } else {
-                    apiService.getSubscription(url, userAgent)
+                    withContext(Dispatchers.IO) { fetchCustomSubscription(url, userAgent) }
                 }
             }
             val nodes = parseSubscription(response)
@@ -65,6 +78,7 @@ class SubscriptionParser(context: Context, clientOverride: OkHttpClient? = null)
      * 解析订阅内容
      */
     fun parseSubscription(content: String): List<Node> {
+        require(content.length <= MAX_CONTENT_CHARS) { "订阅内容过大" }
         Log.d(tag, "Original content length: ${content.length}")
         val normalized = content.trim()
         val finalContent = if (containsSupportedNodeLink(normalized)) {
@@ -76,13 +90,18 @@ class SubscriptionParser(context: Context, clientOverride: OkHttpClient? = null)
                 ?: normalized
         }
         
+        require(finalContent.length <= MAX_CONTENT_CHARS) { "订阅内容过大" }
         val lines = finalContent.split("\n", "\r\n")
             .map { it.trim() }
             .filter { it.isNotEmpty() }
-            
+        require(lines.size <= MAX_LINES) { "订阅行数过多（上限 $MAX_LINES）" }
+        require(lines.all { it.length <= MAX_LINE_CHARS }) { "订阅单行过长" }
+
         Log.d(tag, "Parsed ${lines.size} lines")
-        
-        return lines.mapNotNull { parseNodeLink(it) }
+
+        val nodes = lines.mapNotNull { parseNodeLink(it) }
+        require(nodes.size <= MAX_NODES) { "订阅节点过多（上限 $MAX_NODES）" }
+        return nodes
     }
 
     /** Fetches the built-in catalog without flattening its server-defined groups. */
@@ -127,6 +146,145 @@ class SubscriptionParser(context: Context, clientOverride: OkHttpClient? = null)
                 )
             }
         }
+    }
+
+    /**
+     * 自定义订阅抓取（SSRF 防护）：
+     * - 只允许 HTTPS。HTTP 明文订阅会被中间人篡改节点，且无用户显式
+     *   允许的 UI 开关，故直接拒绝并提示改用 HTTPS（行为变更）。
+     * - 拒绝私网/回环/链路本地/保留地址：字面 IP 在请求（含每跳重定向）
+     *   前校验，域名在 DNS 解析结果上校验（防 DNS rebinding 的二次解析
+     *   绕过，因为校验的就是 OkHttp 实际使用的解析结果）。
+     * - 响应流式限长，与 NetworkClient 的订阅上限一致。
+     */
+    private fun fetchCustomSubscription(url: String, userAgent: String): String {
+        val httpUrl = url.toHttpUrlOrNull() ?: throw IOException("订阅地址无效")
+        requireCustomSubscriptionUrl(httpUrl)
+        val base = clientOverride ?: NetworkClient.withUserAgent(OkHttpClient.Builder())
+            .connectTimeout(AppConfig.NODE_REQUEST_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .readTimeout(AppConfig.NODE_REQUEST_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .build()
+        val baseDns = base.dns
+        val client = base.newBuilder()
+            .dns(object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> {
+                    val addresses = baseDns.lookup(hostname)
+                    if (addresses.isEmpty() || addresses.any { !isPublicAddress(it) }) {
+                        throw UnknownHostException("订阅域名解析到非公网地址，已拒绝: $hostname")
+                    }
+                    return addresses
+                }
+            })
+            .addNetworkInterceptor(Interceptor { chain ->
+                // 每一跳（含重定向）都重新校验，防 HTTPS 跳转到 HTTP/私网。
+                requireCustomSubscriptionUrl(chain.request().url)
+                chain.proceed(chain.request())
+            })
+            .build()
+        val request = Request.Builder().url(httpUrl)
+            .header("User-Agent", userAgent)
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) throw IOException("订阅请求失败（HTTP ${response.code}）")
+            val body = response.body ?: throw IOException("订阅响应为空")
+            if (body.contentLength() > NetworkClient.MAX_SUBSCRIPTION_RESPONSE_BYTES) {
+                throw IOException("订阅响应过大")
+            }
+            val charset = body.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
+            val output = java.io.ByteArrayOutputStream()
+            body.byteStream().use { input ->
+                val buffer = ByteArray(16 * 1024)
+                var total = 0L
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count == -1) break
+                    total += count
+                    if (total > NetworkClient.MAX_SUBSCRIPTION_RESPONSE_BYTES) {
+                        throw IOException("订阅响应过大")
+                    }
+                    output.write(buffer, 0, count)
+                }
+            }
+            return output.toString(charset.name())
+        }
+    }
+
+    private fun requireCustomSubscriptionUrl(url: okhttp3.HttpUrl) {
+        if (!url.isHttps) {
+            throw IOException("自定义订阅必须使用 HTTPS，HTTP 明文订阅已拒绝")
+        }
+        if (url.username.isNotEmpty() || url.password.isNotEmpty()) {
+            throw IOException("订阅地址不应包含用户名/密码")
+        }
+        val host = url.host
+        if (host.equals("localhost", ignoreCase = true) || host.endsWith(".local", ignoreCase = true)) {
+            throw IOException("订阅地址指向本机/局域网，已拒绝")
+        }
+        literalAddress(host)?.let { address ->
+            if (!isPublicAddress(address)) {
+                throw IOException("订阅地址指向非公网 IP，已拒绝")
+            }
+        }
+    }
+
+    /** 仅当 host 是 IP 字面量时解析（不触发 DNS）。 */
+    private fun literalAddress(host: String): InetAddress? {
+        val isIpv4 = host.matches(Regex("""\d{1,3}(\.\d{1,3}){3}"""))
+        val isIpv6 = host.contains(':')
+        if (!isIpv4 && !isIpv6) return null
+        return runCatching { InetAddress.getByName(host) }.getOrNull()
+            ?: throw IOException("订阅地址 IP 无效")
+    }
+
+    private fun isPublicAddress(address: InetAddress): Boolean {
+        if (address.isAnyLocalAddress || address.isLoopbackAddress ||
+            address.isLinkLocalAddress || address.isSiteLocalAddress ||
+            address.isMulticastAddress
+        ) return false
+        val bytes = address.address
+        // IPv4-mapped IPv6（::ffff:a.b.c.d）按内嵌 IPv4 判定。
+        val v4 = when {
+            bytes.size == 4 -> bytes
+            bytes.size == 16 && bytes.copyOfRange(0, 10).all { it == 0.toByte() } &&
+                bytes[10] == 0xFF.toByte() && bytes[11] == 0xFF.toByte() ->
+                bytes.copyOfRange(12, 16)
+            else -> null
+        }
+        if (v4 != null) {
+            val a = v4[0].toInt() and 0xFF
+            val b = v4[1].toInt() and 0xFF
+            val c = v4[2].toInt() and 0xFF
+            return when {
+                a == 0 || a == 10 || a == 127 -> false
+                a == 100 && b in 64..127 -> false // CGNAT 100.64/10
+                a == 169 && b == 254 -> false
+                a == 172 && b in 16..31 -> false
+                a == 192 && b == 0 && c == 0 -> false
+                a == 192 && b == 0 && c == 2 -> false // TEST-NET-1
+                a == 192 && b == 88 && c == 99 -> false
+                a == 192 && b == 168 -> false
+                a == 198 && b in 18..19 -> false // 基准测试 198.18/15
+                a == 198 && b == 51 && c == 100 -> false // TEST-NET-2
+                a == 203 && b == 0 && c == 113 -> false // TEST-NET-3
+                a >= 224 -> false // 组播 + 保留
+                else -> true
+            }
+        }
+        if (bytes.size == 16) {
+            val a = bytes[0].toInt() and 0xFF
+            val b = bytes[1].toInt() and 0xFF
+            if (a == 0xFF) return false // 组播
+            if (a == 0xFE && (b and 0xC0) == 0x80) return false // fe80::/10
+            if ((a and 0xFE) == 0xFC) return false // fc00::/7 ULA
+            if (bytes.all { it == 0.toByte() }) return false // ::
+            if (a == 0x20 && b == 0x01 && bytes[2] == 0x0D.toByte() &&
+                bytes[3] == 0xB8.toByte()
+            ) return false // 2001:db8::/32 文档段
+            if (a == 0x01 && bytes.copyOfRange(1, 8).all { it == 0.toByte() }) {
+                return false // 100::/64 丢弃段
+            }
+        }
+        return true
     }
 
     private fun containsSupportedNodeLink(value: String): Boolean =
@@ -412,9 +570,12 @@ class SubscriptionParser(context: Context, clientOverride: OkHttpClient? = null)
     }
 
     private fun isTrustedFireflyUrl(url: String): Boolean {
+        // 与构建时配置的后端 origin 精确匹配（scheme/host/port 全等）才
+        // 视为受信任：生产为 HTTPS，本地开发可为 http://127.0.0.1；
+        // 用户自填的同名/私网地址不会因此获得设备凭据。
         val trusted = Uri.parse(AppConfig.SUBSCRIPTION_URL)
         val candidate = Uri.parse(url)
-        return candidate.scheme.equals("https", ignoreCase = true) &&
+        return candidate.scheme.equals(trusted.scheme, ignoreCase = true) &&
             candidate.host.equals(trusted.host, ignoreCase = true) &&
             candidate.port == trusted.port
     }

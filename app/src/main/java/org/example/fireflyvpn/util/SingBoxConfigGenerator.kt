@@ -11,7 +11,9 @@ import org.example.fireflyvpn.data.model.NodeType
 import org.example.fireflyvpn.data.model.ProxyMode
 import org.example.fireflyvpn.data.model.IPv6RoutingMode
 import org.example.fireflyvpn.data.model.TunStackMode
+import org.example.fireflyvpn.VpnApplication
 import org.example.fireflyvpn.rules.config.RuleConfigBuilder
+import org.example.fireflyvpn.rules.data.RuleRegistry
 import org.example.fireflyvpn.rules.model.RuleRoutingOptions
 import android.net.Uri
 import android.util.Base64
@@ -20,10 +22,35 @@ data class LanProxyConfig(
     val enabled: Boolean = false,
     val port: Int = AppConfig.LAN_PROXY_DEFAULT_PORT,
     val socksPort: Int = AppConfig.LAN_PROXY_DEFAULT_PORT + 1,
-    val authEnabled: Boolean = false,
+    // 局域网代理监听 0.0.0.0，鉴权强制开启、无弱口令默认值：
+    // 密码由 SettingsRepository 生成强随机值并加密存储，开启时
+    // createLanProxyInbound 会拒绝空/弱密码（fail-closed）。
+    val authEnabled: Boolean = true,
     val username: String = "firefly",
-    val password: String = "firefly"
-)
+    val password: String = ""
+) {
+    companion object {
+        const val MIN_PASSWORD_LENGTH = 12
+        fun isStrongPassword(password: String): Boolean =
+            password.length >= MIN_PASSWORD_LENGTH && password != "firefly"
+    }
+}
+
+/**
+ * Clash API secret：进程内随机生成（32 字节），同一进程所有核心配置
+ * 共用，调用方（LatencyTester/UrlTestManager/健康检查）从这里取
+ * Authorization 头。只绑 127.0.0.1 不够——同机其他应用也能连回环，
+ * 无 secret 时任何应用都能操纵代理选择/测速。进程重启即轮换。
+ */
+object ClashApiSecret {
+    val value: String by lazy {
+        val bytes = ByteArray(32)
+        java.security.SecureRandom().nextBytes(bytes)
+        bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    fun authorizationHeader(): String = "Bearer $value"
+}
 
 /**
  * sing-box 配置生成器
@@ -52,7 +79,11 @@ class SingBoxConfigGenerator {
         hysteria2DownloadMbps: Int = AppConfig.HYSTERIA2_DEFAULT_BANDWIDTH_MBPS,
         tunStackMode: TunStackMode = TunStackMode.GVISOR,
         ruleOptions: RuleRoutingOptions = RuleRoutingOptions(),
-        includeExperimental: Boolean = true
+        includeExperimental: Boolean = true,
+        // 磁盘上实际可用的文件规则 ID（RuleManager.usableRuleIds /
+        // ensureRuleSets 的返回值）。null 时生成器自行查询；已启用但损坏
+        // 被跳过的规则集一律不声明、不引用，避免核心启动失败。
+        usableRuleIds: Set<String>? = null
     ): String {
         // 如果没有节点，生成一个空配置防止崩溃
         if (nodes.isEmpty()) {
@@ -73,7 +104,13 @@ class SingBoxConfigGenerator {
                 "outbounds",
                 createOutbounds(nodes, selectedNodeId, hysteria2UploadMbps, hysteria2DownloadMbps)
             )
-            add("route", createRoute(proxyMode, nodeDomains, nodeIPs, bypassLan, ruleOptions))
+            add(
+                "route",
+                createRoute(
+                    proxyMode, nodeDomains, nodeIPs, bypassLan, ruleOptions, ipv6Mode,
+                    resolveUsableRuleIds(usableRuleIds)
+                )
+            )
             if (includeExperimental) add("experimental", createExperimental())
         }
         return gson.toJson(config)
@@ -92,11 +129,18 @@ class SingBoxConfigGenerator {
                     tunStackMode
                 )
             )
+            // Kill switch（配置层）：无节点时绝不直连兜底，TUN 捕获的流量一律阻断，
+            // 避免“已连接但实际直连”的静默泄漏。Android 层限制：VPN 被系统回收/
+            // 用户关闭时 App 无法阻止流量改走物理网络，真 kill switch 需用户在系统
+            // 设置开启“始终开启 VPN + 无 VPN 时阻止连接”，App 内无法强制。
             add("outbounds", JsonArray().apply {
                 add(JsonObject().apply {
-                    addProperty("type", "direct")
-                    addProperty("tag", "direct")
+                    addProperty("type", "block")
+                    addProperty("tag", "block")
                 })
+            })
+            add("route", JsonObject().apply {
+                addProperty("final", "block")
             })
         }
         return gson.toJson(config)
@@ -124,14 +168,10 @@ class SingBoxConfigGenerator {
                 add("servers", JsonArray().apply {
                     add(JsonObject().apply {
                         addProperty("tag", "dns-direct")
-                        addProperty("address", AppConfig.VPN_DNS_PRIMARY)
+                        addProperty("address", "tls://${AppConfig.VPN_DNS_PRIMARY}")
                         addProperty("detour", "direct")
                     })
-                    add(JsonObject().apply {
-                        addProperty("tag", "dns-local")
-                        addProperty("address", AppConfig.VPN_DNS_CHINA)
-                        addProperty("detour", "direct")
-                    })
+                    add(createNodeDomainDnsServer("dns-local"))
                 })
                 add("rules", JsonArray().apply {
                     if (isDomainServer) {
@@ -196,20 +236,35 @@ class SingBoxConfigGenerator {
                 }
             })
             
-            // DNS - 必须走 direct 避免通过代理解析代理服务器域名
+            // DNS - 必须走 direct 避免通过代理解析代理服务器域名。
+            // 标注：本应用被排除在 TUN 外，测速/热更新等自身流量直连、真实 IP
+            // 对目标服务可见，无法经隧道（见 PublicNodeCatalog 串行镜像说明）；
+            // 此处至少用加密 DNS 保护查询内容。节点服务器域名走 DoH(443)
+            // 的 dns-local（运营商封 853 时 DoT 全超时，见
+            // createNodeDomainDnsServer）；测速目标等其余域名仍走
+            // dns-direct，避免国内解析器返回污染/就近 IP 扭曲测速结果。
             add("dns", JsonObject().apply {
                 add("servers", JsonArray().apply {
                     add(JsonObject().apply {
                         addProperty("tag", "dns-direct")
-                        addProperty("address", AppConfig.VPN_DNS_PRIMARY)
+                        addProperty("address", "tls://${AppConfig.VPN_DNS_PRIMARY}")
                         addProperty("detour", "direct")
                     })
-                    add(JsonObject().apply {
-                        addProperty("tag", "dns-local")
-                        addProperty("address", AppConfig.VPN_DNS_CHINA)
-                        addProperty("detour", "direct")
-                    })
+                    add(createNodeDomainDnsServer("dns-local"))
                 })
+                val nodeDomains = nodes
+                    .mapNotNull { node -> runCatching { validatedNode(node).server }.getOrNull() }
+                    .filter { NodeConfigurationPolicy.ipCidr(it) == null }
+                    .distinct()
+                if (nodeDomains.isNotEmpty()) {
+                    add("rules", JsonArray().apply {
+                        add(JsonObject().apply {
+                            add("domain", JsonArray().apply { nodeDomains.forEach { add(it) } })
+                            addProperty("server", "dns-local")
+                        })
+                    })
+                }
+                addProperty("final", "dns-direct")
             })
             
             // Inbound - 仅 HTTP mixed，无 TUN
@@ -256,6 +311,7 @@ class SingBoxConfigGenerator {
             add("experimental", JsonObject().apply {
                 add("clash_api", JsonObject().apply {
                     addProperty("external_controller", "127.0.0.1:$clashApiPort")
+                    addProperty("secret", ClashApiSecret.value)
                 })
             })
         }
@@ -269,21 +325,45 @@ class SingBoxConfigGenerator {
         }
     }
     
+    /**
+     * 节点服务器域名专用 DNS 服务器（直连、加密）。
+     *
+     * 隧道建立前节点域名只能直连解析：用 AliDNS DoH(443) 而非 DoT(853)——
+     * 移动运营商封 853 时 DoT 全超时、域名节点整组不可用，443 与普通
+     * HTTPS 同端口不易被整段封锁。按 IP 连接 + tls.server_name 校验
+     * 证书（SAN=dns.alidns.com），不需先解析解析器自身域名。
+     * 取舍：sing-box 旧版 DNS 规则首匹配、无服务器失败回退链，无法
+     * “DoT 失败再 DoH”，故直接以 DoH 为唯一节点域名解析；SNI
+     * (dns.alidns.com) 与解析器可见查询这一最小暴露与原 DoT 相同。
+     * 绝不回退底层网络明文 DNS——那会把节点域名明文暴露给运营商；
+     * DoH 也被封时应换 IP 节点。普通域名不走此服务器（见各配置
+     * final/规则），无普通域名泄漏面扩大。
+     */
+    private fun createNodeDomainDnsServer(tag: String): JsonObject = JsonObject().apply {
+        addProperty("tag", tag)
+        addProperty("address", AppConfig.NODE_DOMAIN_DNS_DOH_URL)
+        add("tls", JsonObject().apply {
+            addProperty("server_name", AppConfig.NODE_DOMAIN_DNS_TLS_SERVER_NAME)
+        })
+        addProperty("detour", "direct")
+    }
+
     private fun createDnsConfig(proxyMode: ProxyMode, nodeDomains: List<String>, ipv6Mode: IPv6RoutingMode): JsonObject {
         val servers = JsonArray().apply {
             add(JsonObject().apply {
                 addProperty("tag", "google")
                 addProperty("address", "tls://${AppConfig.VPN_DNS_PRIMARY}")
-                // DNS 兜底：DoT 本身加密防污染，改走 direct 而非 proxy，
-                // 节点失效时域名仍可解析，避免“连上没网”被 DNS 死锁放大；
-                // 取舍：8.8.8.8:853 若被封锁则解析失败，此时 CN/节点域名仍走 local。
-                addProperty("detour", "direct")
+                // P0-2 防 DNS 泄漏：final DNS 的 DoT 必须经 proxy 隧道发出，
+                // 本地网络/运营商看不到查询域名，解析器看到的是节点出口 IP。
+                // 取舍：节点不通时普通域名解析随之失败（fail-closed，不回退直连
+                // 泄漏）；节点服务器域名有下方 local 规则单独解析，不依赖隧道，
+                // 故不会形成“解析不了节点→连不上隧道”的死锁。节点失效的发现与
+                // 切换由健康检查/恢复路径的底层探测负责，配置层优先防泄漏。
+                addProperty("detour", "proxy")
             })
-            add(JsonObject().apply {
-                addProperty("tag", "local")
-                addProperty("address", AppConfig.VPN_DNS_CHINA)
-                addProperty("detour", "direct")
-            })
+            // 仅供节点服务器域名解析（见下方规则），普通域名仍走上方
+            // 经隧道的 google，不回退本地/明文解析。
+            add(createNodeDomainDnsServer("local"))
         }
         
         val rules = JsonArray()
@@ -296,21 +376,19 @@ class SingBoxConfigGenerator {
             })
         }
         
-        // 2. 通过本地 DNS 解析 CN 域名（使用 rule_set）
-        if (proxyMode == ProxyMode.SMART) {
-            rules.add(JsonObject().apply {
-                add("rule_set", JsonArray().apply {
-                    add("geosite-cn")
-                })
-                addProperty("server", "local")
-            })
-        }
+        // 注意：智能分流的 CN 域名也不再走 local DNS——否则查询域名对本地
+        // 解析器全量可见（直连流量本身可见目的地，但不应再额外泄漏全部
+        // CN 查询记录）。CN 域名经隧道 DoT 解析，代价是可能拿到非本地
+        // CDN 节点；隐私优先，智能分流的直连解释文案已向用户说明。
         
         // 基于 IPv6 模式的 DNS 策略
         val dnsStrategy = when (ipv6Mode) {
             IPv6RoutingMode.ONLY -> "ipv6_only"
             IPv6RoutingMode.PREFER -> "prefer_ipv6"
-            else -> "prefer_ipv4"
+            IPv6RoutingMode.ENABLED -> "prefer_ipv4"
+            // 禁用时用 ipv4_only 而非 prefer_ipv4：不返回 AAAA，避免应用拿到
+            // IPv6 地址后绕过隧道直连（prefer 仍会返回 AAAA）。
+            IPv6RoutingMode.DISABLED -> "ipv4_only"
         }
         
         return JsonObject().apply {
@@ -318,6 +396,8 @@ class SingBoxConfigGenerator {
             add("rules", rules)
             addProperty("final", "google")
             addProperty("strategy", dnsStrategy)
+            // 不同 DNS 服务器的缓存隔离，避免 local 解析结果被 final 复用
+            addProperty("independent_cache", true)
         }
     }
     
@@ -399,14 +479,18 @@ class SingBoxConfigGenerator {
             if (type == "http") {
                 addProperty("set_system_proxy", false)
             }
-            if (lanProxy.authEnabled) {
-                add("users", JsonArray().apply {
-                    add(JsonObject().apply {
-                        addProperty("username", lanProxy.username.ifBlank { "firefly" })
-                        addProperty("password", lanProxy.password.ifBlank { "firefly" })
-                    })
-                })
+            // 鉴权强制：忽略 authEnabled=false 的旧设置，0.0.0.0 入站
+            // 绝不无鉴权暴露；密码为空/弱口令时 fail-closed 拒绝生成。
+            require(LanProxyConfig.isStrongPassword(lanProxy.password)) {
+                "局域网代理密码过弱，请在局域网代理设置中设置至少 " +
+                    "${LanProxyConfig.MIN_PASSWORD_LENGTH} 位密码"
             }
+            add("users", JsonArray().apply {
+                add(JsonObject().apply {
+                    addProperty("username", lanProxy.username.ifBlank { "firefly" })
+                    addProperty("password", lanProxy.password)
+                })
+            })
         }
     }
 
@@ -972,7 +1056,7 @@ class SingBoxConfigGenerator {
         val rawLink = node.getRawLinkPlain()
         val uri = Uri.parse(rawLink)
         val userInfo = uri.userInfo ?: ""
-        val parts = userInfo.split(":")
+        val parts = userInfo.split(":", limit = 2) // 密码可含冒号，不能截断
         val username = parts.getOrNull(0) ?: ""
         val password = parts.getOrNull(1) ?: ""
         
@@ -988,7 +1072,7 @@ class SingBoxConfigGenerator {
             addProperty("server", node.server)
             addProperty("server_port", node.port)
             addProperty("version", version)
-            if (username.isNotEmpty()) {
+            if (username.isNotEmpty() || password.isNotEmpty()) {
                 addProperty("username", username)
                 addProperty("password", password)
             }
@@ -1002,7 +1086,7 @@ class SingBoxConfigGenerator {
         val rawLink = node.getRawLinkPlain()
         val uri = Uri.parse(rawLink)
         val userInfo = uri.userInfo ?: ""
-        val parts = userInfo.split(":")
+        val parts = userInfo.split(":", limit = 2) // 密码可含冒号，不能截断
         val username = parts.getOrNull(0) ?: ""
         val password = parts.getOrNull(1) ?: ""
         val useTls = rawLink.startsWith("https://")
@@ -1011,7 +1095,7 @@ class SingBoxConfigGenerator {
             addProperty("type", "http")
             addProperty("server", node.server)
             addProperty("server_port", node.port)
-            if (username.isNotEmpty()) {
+            if (username.isNotEmpty() || password.isNotEmpty()) {
                 addProperty("username", username)
                 addProperty("password", password)
             }
@@ -1147,13 +1231,39 @@ class SingBoxConfigGenerator {
         return String(Base64.decode(padded, Base64.DEFAULT), Charsets.UTF_8)
     }
 
+    /**
+     * 解析 SS 链接的 method:password，兼容三种格式：
+     * 1. SIP002：ss://base64(method:password)@host:port
+     * 2. 明文：ss://method:password@host:port（method/password 可能百分号编码，
+     *    密码本身可含冒号）
+     * 3. 旧式：ss://base64(method:password@host:port)（整串编码、无 @ 分隔，
+     *    此前解码后会把 @host:port 一并当成密码）
+     */
     private fun parseShadowsocksMethodPassword(linkContent: String): String {
-        val credentials = linkContent.substringBefore("@")
-        return when {
-            credentials.contains(":") -> credentials
-            credentials.isNotBlank() -> runCatching { decodeBase64Compat(credentials) }.getOrDefault("aes-256-gcm:password")
-            else -> "aes-256-gcm:password"
+        // 去掉 query（plugin 等参数里可能含 @，不能干扰凭据切分）
+        val content = linkContent.substringBefore("?")
+        if (content.contains("@")) {
+            // host:port 在最后一个 @ 之后；密码含未编码 @ 时也能正确切分
+            val credentials = content.substringBeforeLast("@")
+            return when {
+                credentials.contains(":") -> {
+                    // 明文格式：分别解码，避免密码里的 %3A/%40 被误当分隔符，
+                    // 密码中的冒号由调用方 split(limit = 2) 保留
+                    val method = Uri.decode(credentials.substringBefore(":"))
+                    val password = Uri.decode(credentials.substringAfter(":"))
+                    "$method:$password"
+                }
+                credentials.isNotBlank() ->
+                    runCatching { decodeBase64Compat(credentials) }
+                        .getOrDefault("aes-256-gcm:password")
+                else -> "aes-256-gcm:password"
+            }
         }
+        // 旧式整串 Base64：解码结果为 method:password@host:port，剥掉主机部分
+        if (content.isBlank()) return "aes-256-gcm:password"
+        val decoded = runCatching { decodeBase64Compat(content) }.getOrNull()
+            ?: return "aes-256-gcm:password"
+        return if (decoded.contains("@")) decoded.substringBeforeLast("@") else decoded
     }
 
     /**
@@ -1276,12 +1386,28 @@ class SingBoxConfigGenerator {
         }
     }
     
+    /**
+     * 解析可用规则集：调用方显式传入优先；未传则查磁盘实际可用集
+     * （RuleManager.usableRuleIds）。无 Application 的场景（JVM 单元测试）
+     * 返回 null 表示不按可用性过滤，保持旧行为；Application 已就绪但
+     * 查询异常时返回空集——宁可降级为无规则集分流，也不能把损坏规则集
+     * 写进配置让核心启动失败。
+     */
+    private fun resolveUsableRuleIds(explicit: Set<String>?): Set<String>? {
+        if (explicit != null) return explicit
+        val application = runCatching { VpnApplication.instance }.getOrNull() ?: return null
+        return runCatching { RuleManager.usableRuleIds(application) }
+            .getOrDefault(emptySet())
+    }
+
     private fun createRoute(
         proxyMode: ProxyMode,
         nodeDomains: List<String>,
         nodeIPs: List<String>,
         bypassLan: Boolean = true,
-        ruleOptions: RuleRoutingOptions = RuleRoutingOptions()
+        ruleOptions: RuleRoutingOptions = RuleRoutingOptions(),
+        ipv6Mode: IPv6RoutingMode = IPv6RoutingMode.DISABLED,
+        usableRuleIds: Set<String>? = null
     ): JsonObject {
         val rules = JsonArray()
         
@@ -1307,25 +1433,32 @@ class SingBoxConfigGenerator {
             })
         }
 
-        // 广告规则优先于普通分流，但保留 DNS、局域网和代理服务器防环路规则在前。
-        RuleConfigBuilder.blockingRules(ruleOptions).forEach(rules::add)
-        
-        if (proxyMode == ProxyMode.SMART) {
-            // 4. 中国域名 -> 直接访问（使用 geosite-cn 规则集）
+        // IPv6 禁用时核心层阻断 v6：Builder 仍捕获 ::/0（见 BoxPlatformInterface），
+        // 若不捕获，IPv6 会绕过 TUN 直连泄漏；捕获后在此 reject 实现彻底禁用。
+        if (ipv6Mode == IPv6RoutingMode.DISABLED) {
             rules.add(JsonObject().apply {
-                add("rule_set", JsonArray().apply {
-                    add("geosite-cn")
-                })
-                addProperty("outbound", "direct")
+                addProperty("ip_version", 6)
+                addProperty("action", "reject")
             })
+        }
 
-            // 5. 中国 IP 地址 -> 直接访问（使用 geoip-cn 规则集）
-            rules.add(JsonObject().apply {
-                add("rule_set", JsonArray().apply {
-                    add("geoip-cn")
-                })
-                addProperty("outbound", "direct")
-            })
+        // 广告/QUIC 规则优先于普通分流，但保留 DNS、局域网和代理服务器防环路规则在前。
+        // QUIC(UDP/443) 拦截默认开启（blockQuicEnabled 默认 true，可在规则页关闭）：
+        // 强制浏览器回退 TCP，避免 QUIC 绕过域名分流与嗅探。
+        RuleConfigBuilder.blockingRules(ruleOptions, usableRuleIds).forEach(rules::add)
+
+        if (proxyMode == ProxyMode.SMART) {
+            // 4/5. 中国域名/IP -> 直接访问。规则集损坏被跳过时连引用一并
+            // 省略（对应流量改走 final=proxy，降级但不阻断启动），且与
+            // 下方 declarations 的过滤保持一致，不留无声明引用。
+            listOf(RuleRegistry.GEOSITE_CN_ID, RuleRegistry.GEOIP_CN_ID)
+                .filter { usableRuleIds == null || it in usableRuleIds }
+                .forEach { ruleId ->
+                    rules.add(JsonObject().apply {
+                        add("rule_set", JsonArray().apply { add(ruleId) })
+                        addProperty("outbound", "direct")
+                    })
+                }
         }
         
         // 6. 代理服务器 IP -> 直接连接 (在所有模式下都需要，避免路由死循环)
@@ -1341,11 +1474,15 @@ class SingBoxConfigGenerator {
         return JsonObject().apply {
             add("rules", rules)
             
-            val declarations = RuleConfigBuilder.declarations(proxyMode, ruleOptions)
+            val declarations = RuleConfigBuilder.declarations(proxyMode, ruleOptions, usableRuleIds)
             if (declarations.size() > 0) {
                 add("rule_set", declarations)
             }
             
+            // Kill switch（配置层）：final 永远 proxy，无 direct 兜底；节点失效时
+            // 流量失败而非直连泄漏（strict_route 已在 TUN 入站开启）。限制：
+            // 分应用白名单外的应用、本应用自身（被排除在 TUN 外）不受此约束；
+            // VPN 进程被杀后需系统“无 VPN 时阻止连接”兜底，App 无法强制。
             addProperty("final", "proxy")
             addProperty("auto_detect_interface", true)
         }
@@ -1357,7 +1494,10 @@ class SingBoxConfigGenerator {
     private fun createExperimental(): JsonObject {
         return JsonObject().apply {
             add("cache_file", JsonObject().apply { addProperty("enabled", true) })
-            add("clash_api", JsonObject().apply { addProperty("external_controller", "127.0.0.1:9090") })
+            add("clash_api", JsonObject().apply {
+                addProperty("external_controller", "127.0.0.1:9090")
+                addProperty("secret", ClashApiSecret.value)
+            })
         }
     }
 

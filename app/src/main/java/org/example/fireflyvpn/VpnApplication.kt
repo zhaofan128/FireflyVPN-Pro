@@ -6,6 +6,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import org.example.fireflyvpn.data.local.AppDatabase
 import org.example.fireflyvpn.service.VpnConnectivityRecoveryManager
 import org.example.fireflyvpn.util.RuleManager
 import org.example.fireflyvpn.util.RuntimeLog
@@ -14,7 +15,8 @@ import org.example.fireflyvpn.util.SignatureVerifier
 class VpnApplication : Application() {
     
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private lateinit var connectivityRecoveryManager: VpnConnectivityRecoveryManager
+    @Volatile
+    private var connectivityRecoveryManager: VpnConnectivityRecoveryManager? = null
     
     override fun onCreate() {
         super.onCreate()
@@ -35,9 +37,25 @@ class VpnApplication : Application() {
             defaultCrashHandler?.uncaughtException(thread, throwable)
         }
 
-        connectivityRecoveryManager = VpnConnectivityRecoveryManager(this, applicationScope)
-        connectivityRecoveryManager.start()
-        
+        // 冷启动不在主线程打开 SQLCipher：数据库预热与健康监控启动都放到 IO
+        // 线程。预热后 UI/ViewModel 再取数据库实例只是读缓存，不再同步开库；
+        // 预热失败不阻塞启动，真正用库时仍会走隔离备份重建流程并抛错提示。
+        applicationScope.launch(Dispatchers.IO) {
+            runCatching { AppDatabase.getInstance(this@VpnApplication) }
+                .onFailure {
+                    Log.w("VpnApplication", "Background database warm-up failed", it)
+                    RuntimeLog.warn("AppDatabase", "Background database warm-up failed", it)
+                }
+            runCatching {
+                val manager = VpnConnectivityRecoveryManager(this@VpnApplication, applicationScope)
+                connectivityRecoveryManager = manager
+                manager.start()
+            }.onFailure {
+                Log.w("VpnApplication", "Failed to start VPN connectivity recovery", it)
+                RuntimeLog.warn("VpnRecovery", "Failed to start VPN connectivity recovery", it)
+            }
+        }
+
         // 后台更新规则集（不阻塞启动，失败不影响使用）
         applicationScope.launch(Dispatchers.IO) {
             try {

@@ -78,6 +78,9 @@ internal class ApkDownloadTransfer(private val execute: (Request) -> Response) {
             throw ProtocolException("服务器返回了无效的安装包响应")
         }
         val body = response.body ?: throw IOException("服务器未返回安装包")
+        if (total != UNKNOWN_LENGTH && total > DownloadManager.MAX_APK_BYTES) {
+            throw IOException("安装包过大（上限 ${DownloadManager.MAX_APK_BYTES / 1024 / 1024} MiB）")
+        }
         checkRunning()
         if (offset == 0L && metadata.exists() && !metadata.delete()) {
             throw IOException("无法清理下载缓存")
@@ -107,6 +110,9 @@ internal class ApkDownloadTransfer(private val execute: (Request) -> Response) {
                 if (total != UNKNOWN_LENGTH && count > total - downloaded) {
                     throw ProtocolException("服务器返回的安装包长度有误")
                 }
+                if (count > DownloadManager.MAX_APK_BYTES - downloaded) {
+                    throw IOException("安装包过大（上限 ${DownloadManager.MAX_APK_BYTES / 1024 / 1024} MiB）")
+                }
                 output.write(buffer, 0, count)
                 downloaded += count
                 onProgress(downloaded, total)
@@ -119,7 +125,7 @@ internal class ApkDownloadTransfer(private val execute: (Request) -> Response) {
 
     private fun readPartial(file: File, metadata: File, source: String): Partial? {
         val offset = file.length()
-        if (offset == 0L || !metadata.isFile) return null
+        if (offset == 0L || offset > DownloadManager.MAX_APK_BYTES || !metadata.isFile) return null
         val properties = runCatching {
             Properties().apply { metadata.inputStream().use(::load) }
         }.getOrNull() ?: return null

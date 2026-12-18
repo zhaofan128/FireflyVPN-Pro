@@ -331,7 +331,12 @@ fun SpeedTestDialog(
                 val totalBytes = selectedSize.bytes * (if (selectedDirection == SpeedTestDirection.BOTH) 2 else 1)
                 val totalMb = totalBytes / 1_000_000
                 val targetLabel = if (targetMode == SpeedTestTargetMode.NODE) "节点带宽" else "直连带宽"
-                Text("本次将测试$targetLabel，预计消耗约 ${totalMb}MB 流量，另有每个方向约 0.1MB 预热流量。\n高速网络建议选择 25MB 或 50MB，以减少短样本误差。")
+                Text(
+                    "本次将测试$targetLabel，预计消耗约 ${totalMb}MB 流量，另有每个方向约 0.1MB 预热流量。\n" +
+                        "高速网络建议选择 25MB 或 50MB，以减少短样本误差。\n" +
+                        "隐私提示：测速会向第三方测速服务（Cloudflare）发起请求，对方能看到请求来源 IP" +
+                        "（直连测速为你的真实 IP，节点测速为节点出口 IP）。"
+                )
             },
             confirmButton = {
                 TextButton(

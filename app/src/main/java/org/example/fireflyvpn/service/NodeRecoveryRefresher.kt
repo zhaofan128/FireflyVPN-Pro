@@ -37,9 +37,12 @@ internal data class NodeRecoveryRefreshPlan(
 /** 只供 VPN 故障恢复使用；网络请求绑定到底层非 VPN 网络。 */
 internal class NodeRecoveryRefresher(context: Context) {
     private val appContext = context.applicationContext
-    private val database = AppDatabase.getInstance(appContext)
-    private val nodeDao = database.nodeDao()
-    private val subscriptionDao = database.subscriptionDao()
+
+    // 懒加载：构造时不打开 SQLCipher 数据库，避免冷启动在主线程开库；
+    // 首次真正恢复时才初始化（恢复路径运行在 IO 线程）。
+    private val database by lazy { AppDatabase.getInstance(appContext) }
+    private val nodeDao by lazy { database.nodeDao() }
+    private val subscriptionDao by lazy { database.subscriptionDao() }
     private val settingsRepository = SettingsRepository(appContext)
 
     /**

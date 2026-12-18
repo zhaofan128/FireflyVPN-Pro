@@ -9,6 +9,7 @@ import io.nekohasekai.libbox.NetworkInterfaceIterator
 import io.nekohasekai.libbox.PlatformInterface
 import io.nekohasekai.libbox.StringIterator
 import io.nekohasekai.libbox.TunOptions
+import org.example.fireflyvpn.network.NetworkClient
 
 /**
  * 无头平台接口 - 用于 URL Test 等不需要 VPN/TUN 的场景
@@ -50,24 +51,27 @@ class HeadlessPlatformInterface(private val context: Context) : PlatformInterfac
     
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {
         Log.d(TAG, "startDefaultInterfaceMonitor")
-        // 检测当前活动网络接口并通知 sing-box
+        // 只报非 VPN 物理网络：VPN 已连接时 activeNetwork 是 tun 接口，
+        // 把它报给无头实例会让测速流量绕回隧道（与 UrlTestManager 的
+        // 物理网络选择一致）。selectUnderlyingNetwork 已按 VALIDATED
+        // 优先、Wi-Fi/以太网优先于移动数据排序并排除 VPN/captive 网络；
+        // 无可用物理网络时不通知，绝不回退到 tun。
         try {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            val activeNetwork = cm.activeNetwork
-            if (activeNetwork != null) {
-                val linkProperties = cm.getLinkProperties(activeNetwork)
-                val interfaceName = linkProperties?.interfaceName
-                if (interfaceName != null) {
-                    val netIf = java.net.NetworkInterface.getByName(interfaceName)
-                    val index = netIf?.index ?: 0
-                    Log.d(TAG, "Default interface: $interfaceName (index=$index)")
-                    listener?.updateDefaultInterface(interfaceName, index, false, false)
-                } else {
-                    Log.w(TAG, "No interface name found for active network")
-                }
-            } else {
-                Log.w(TAG, "No active network")
+            val network = NetworkClient.selectUnderlyingNetwork(context)
+            if (network == null) {
+                Log.w(TAG, "No usable non-VPN physical network")
+                return
             }
+            val interfaceName = cm.getLinkProperties(network)?.interfaceName
+            if (interfaceName == null) {
+                Log.w(TAG, "No interface name found for physical network")
+                return
+            }
+            val netIf = java.net.NetworkInterface.getByName(interfaceName)
+            val index = netIf?.index ?: 0
+            Log.d(TAG, "Default interface: $interfaceName (index=$index)")
+            listener?.updateDefaultInterface(interfaceName, index, false, false)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to detect default interface", e)
         }

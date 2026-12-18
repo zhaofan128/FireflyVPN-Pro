@@ -133,11 +133,20 @@ export async function enrollDevice(
       throw new AppError("device_revoked", 403);
     }
     if (existing.publicKeySpki !== input.publicKeySpki) {
-      // A reinstall keeps the hardware-derived device ID but necessarily
-      // creates a new local P-256 key and loses the old bearer token. Once all
-      // authoritative account/device restrictions above have passed, atomically
-      // bind a fresh credential to the same device record. The previous token
-      // stops working immediately.
+      // SECURITY (P0): knowing a deviceId is not proof of ownership. The
+      // client key is ECDH-only (Android Keystore PURPOSE_AGREE_KEY), so the
+      // protocol has no old-private-key signing capability; the only existing
+      // ownership proof is the current device token. Require it before
+      // rotating to a different public key. Without it (e.g. a reinstall that
+      // lost both key and token) the device must go through an out-of-band
+      // reset flow, which is NOT implemented yet -- reject instead of
+      // silently rebinding to whoever submits a new key first.
+      if (!await verifyExistingToken(request, existing.tokenHash)) {
+        throw new AppError("device_rebind_requires_reset", 403);
+      }
+      // Authenticated key rotation via enroll: atomically bind a fresh
+      // credential to the same device record. The previous token stops
+      // working immediately.
       const deviceToken = encodeBase64Url(randomBytes(32));
       const tokenHash = await sha256Base64Url(deviceToken);
       const rebound = await rotateDeviceCredentials(
@@ -169,6 +178,15 @@ export async function enrollDevice(
       alreadyEnrolled: true,
     };
   }
+
+  // Anonymous registration has no attestation (Play Integrity / App Attest
+  // NOT implemented), so a script can mint accounts. Cap *new* device
+  // creation per IP much tighter than general enroll traffic; existing
+  // devices re-enrolling are unaffected. This only raises harvesting cost,
+  // it does not prove a real device.
+  await enforceRateLimit(db, "device_create", {
+    ip: requestClientIp(request),
+  }, now.getTime());
 
   const accountId = randomHex(32);
   const deviceToken = encodeBase64Url(randomBytes(32));

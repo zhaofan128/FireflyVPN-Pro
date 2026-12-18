@@ -137,10 +137,18 @@ describe("anonymous device enrollment", () => {
     expect(repeated.data.accountId).toBe(created.data.accountId);
   });
 
-  it("rebinds a fresh key and token after reinstalling the same active device", async () => {
+  it("rebinds a fresh key only with proof of the existing token", async () => {
     const created = await (await enroll()).json() as EnrollResponse;
     const reinstalledKey = await publicKeySpki();
-    const response = await enroll({ publicKey: reinstalledKey });
+    // Knowing the deviceId alone must not rotate credentials (P0).
+    const unauthenticated = await enroll({ publicKey: reinstalledKey });
+    expect(unauthenticated.status).toBe(403);
+    expect(await unauthenticated.json()).toMatchObject({
+      ok: false, error: "device_rebind_requires_reset",
+    });
+    const wrongToken = await enroll({ publicKey: reinstalledKey }, "x".repeat(43));
+    expect(wrongToken.status).toBe(403);
+    const response = await enroll({ publicKey: reinstalledKey }, created.data.deviceToken);
     const rebound = await response.json() as EnrollResponse;
 
     expect(response.status).toBe(200);
@@ -185,7 +193,9 @@ describe("anonymous device enrollment", () => {
 
     await env.DB.prepare("UPDATE devices SET status = 'active' WHERE id = ?1")
       .bind(DEVICE_ID).run();
-    const unbanned = await enroll({ publicKey: reinstalledKey });
+    // Even unbanned, rebind still requires the existing token.
+    expect((await enroll({ publicKey: reinstalledKey })).status).toBe(403);
+    const unbanned = await enroll({ publicKey: reinstalledKey }, created.data.deviceToken);
     const rebound = await unbanned.json() as EnrollResponse;
     expect(unbanned.status).toBe(200);
     expect(rebound.data.accountId).toBe(created.data.accountId);

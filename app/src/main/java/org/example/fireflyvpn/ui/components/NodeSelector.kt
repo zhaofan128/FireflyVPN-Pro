@@ -87,8 +87,9 @@ fun ProxyModeSelector(
     onModeChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    Column(modifier = modifier.fillMaxWidth()) {
     Row(
-        modifier = modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // 全局代理按钮
@@ -106,6 +107,18 @@ fun ProxyModeSelector(
             onClick = { onModeChange(false) },
             modifier = Modifier.weight(1f)
         )
+    }
+    Spacer(modifier = Modifier.height(6.dp))
+    Text(
+        text = if (isGlobalMode) {
+            "全局代理：全部流量经节点，本地网络只能看到与节点的连接。"
+        } else {
+            "智能分流：国内域名/IP 直连、不经隧道，本地网络能看到这类连接的" +
+                "目标（DNS 仍经隧道加密解析）；其余流量经节点。更注重隐私请用全局代理。"
+        },
+        fontSize = 12.sp,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
     }
 }
 
