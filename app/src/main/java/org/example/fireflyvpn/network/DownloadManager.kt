@@ -254,7 +254,7 @@ object DownloadManager {
             buildList {
                 addAll(signingInfo.apkContentsSigners.orEmpty())
                 if (!signingInfo.hasMultipleSigners()) {
-                    addAll(signingInfo.pastSigningCertificates.orEmpty())
+                    addAll(signingInfo.signingCertificateHistory.orEmpty())
                 }
             }
         } else {

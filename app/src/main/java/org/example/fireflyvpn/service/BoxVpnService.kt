@@ -575,8 +575,9 @@ class BoxVpnService : VpnService() {
                 val newClient = io.nekohasekai.libbox.CommandClient(handler, options)
                 // 发布前确认自己仍是当前任务：清理/新初始化已把 commandClientJob
                 // 摘除或替换时，本地客户端直接断开，绝不覆盖发布造成泄漏/复活。
+                val selfJob = currentCoroutineContext()[Job]
                 val published = synchronized(resourceLock) {
-                    if (commandClientJob === currentCoroutineContext()[Job] && isRunning) {
+                    if (commandClientJob === selfJob && isRunning) {
                         commandClient = newClient
                         true
                     } else {
