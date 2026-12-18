@@ -28,7 +28,11 @@ import io.nekohasekai.libbox.NetworkInterface as LibboxNetworkInterface
  * 适配 libbox 1.13.0-rc.3 API
  */
 class BoxPlatformInterface(
-    private val service: BoxVpnService
+    private val service: BoxVpnService,
+    // 与生成配置时同一份 IPv6 模式，构造传入；openTun 不再 runBlocking
+    // 读 DataStore（阻塞核心回调线程且可能与配置不一致）。
+    private val ipv6Mode: org.example.fireflyvpn.data.model.IPv6RoutingMode =
+        org.example.fireflyvpn.data.model.IPv6RoutingMode.DISABLED
 ) : PlatformInterface {
     
     companion object {
@@ -311,43 +315,25 @@ class BoxPlatformInterface(
             builder.addAddress(address.address(), address.prefix())
         }
 
-        // 自动路由：按 IPv6 模式加路由，与配置里的 route_address 保持一致，
-        // 不能无条件双栈。此前 DISABLED 时 TUN 无 IPv6 地址却加 ::/0，
-        // ONLY 时又多加 IPv4 默认路由，都与模式语义矛盾。
+        // 自动路由：按构造传入的 IPv6 模式加路由，与配置 route_address
+        // 保持一致（ONLY 不加 IPv4 默认路由，其余双栈捕获）。
         if (options.autoRoute) {
             // DNS 服务器
             builder.addDnsServer(options.dnsServerAddress.value)
 
-            val ipv6Mode = runCatching {
-                val settingsRepo =
-                    org.example.fireflyvpn.data.repository.SettingsRepository(service)
-                kotlinx.coroutines.runBlocking { settingsRepo.ipv6RoutingMode.first() }
-            }.onFailure {
-                Log.w(TAG, "Failed to read IPv6 routing mode; inferring from TUN addresses", it)
-            }.getOrNull() ?: if (hasInet6Address) {
-                org.example.fireflyvpn.data.model.IPv6RoutingMode.ENABLED
-            } else {
-                org.example.fireflyvpn.data.model.IPv6RoutingMode.DISABLED
+            // 生成器所有模式都下发 inet6_address + route_address ::/0
+            // （DISABLED 为捕获后 reject 黑洞），Builder 只按模式加路由、
+            // 不再补占位地址，两边严格一致。
+            if (!hasInet6Address) {
+                Log.w(TAG, "TUN options missing inet6 address (ipv6Mode=$ipv6Mode)")
             }
-
             when (ipv6Mode) {
-                org.example.fireflyvpn.data.model.IPv6RoutingMode.DISABLED -> {
-                    if (hasInet4Address) builder.addRoute("0.0.0.0", 0)
-                    // 禁用 IPv6 不能等于放行 IPv6：仍捕获 ::/0 防真实地址泄漏，
-                    // 由核心 ip_version=6 reject 规则黑洞（见 SingBoxConfigGenerator）。
-                    // 核心此时不下发 inet6 地址，需补一个占位地址，否则 Android
-                    // 可能拒绝建立带 IPv6 路由却无 IPv6 地址的 VPN 接口。
-                    if (!hasInet6Address) builder.addAddress("2001:db8::1", 126)
-                    builder.addRoute("::", 0)
-                }
                 org.example.fireflyvpn.data.model.IPv6RoutingMode.ONLY -> {
                     // 仅 IPv6：不加 IPv4 默认路由（与 route_address 一致）。
-                    if (!hasInet6Address) builder.addAddress("2001:db8::1", 126)
                     builder.addRoute("::", 0)
                 }
                 else -> {
                     if (hasInet4Address) builder.addRoute("0.0.0.0", 0)
-                    if (!hasInet6Address) builder.addAddress("2001:db8::1", 126)
                     builder.addRoute("::", 0)
                 }
             }

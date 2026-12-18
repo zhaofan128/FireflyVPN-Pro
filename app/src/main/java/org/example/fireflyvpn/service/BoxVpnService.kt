@@ -115,6 +115,12 @@ class BoxVpnService : VpnService() {
     private var startJob: Job? = null
     private var stopJob: Job? = null
     private var restartJob: Job? = null
+    // 各 Job 登记时的生命周期代次（lifecycleLock 保护）。join 只等代次
+    // 更旧的操作：新启动 join 旧停止、旧停止又 join 新启动会互相等待
+    // 死锁（连接后 1 秒断开/卡死），按代次定向 join 打破环。
+    private var startJobGeneration = 0L
+    private var stopJobGeneration = 0L
+    private var restartJobGeneration = 0L
     /** 重启连点合并标志（Job 登记前也生效，防并发调用竞态）。 */
     private val restartInProgress = AtomicBoolean(false)
     private var lastStartId = 0
@@ -203,9 +209,19 @@ class BoxVpnService : VpnService() {
         val previousStop: Job?
         synchronized(lifecycleLock) {
             generation = lifecycleGeneration.incrementAndGet()
+            // 新启动意图作废停止中状态：此前 isStopping 只在停止清理
+            // 结束时清零，停止未收尾就点连接会被 isLifecycleCurrent
+            // 判 superseded 直接放弃，表现为连接 1 秒断开。停止清理
+            // 仍由下方 join previousStop 等它真正完成，不并发进核心。
+            if (isStopping.getAndSet(false)) {
+                Log.d(TAG, "Start supersedes in-progress stop (gen=$generation)")
+            }
             previousStart = startJob
             previousRestart = restartJob
-            previousStop = stopJob?.takeIf { it.isActive }
+            previousStop = stopJob?.takeIf { it.isActive && stopJobGeneration < generation }
+            if (stopJob?.isActive == true && previousStop == null) {
+                Log.w(TAG, "Skip joining newer stop job to avoid deadlock (gen=$generation, stopGen=$stopJobGeneration)")
+            }
             previousStart?.cancel()
             previousRestart?.cancel()
         }
@@ -330,7 +346,8 @@ class BoxVpnService : VpnService() {
                 markPendingStartNode(activeStartNode.id)
                 startWithNodeIsolation(
                     allNodes, effectiveNodeId, nodeName, internalSocksPort,
-                    restoreSelection = systemStart, generation = generation
+                    restoreSelection = systemStart, generation = generation,
+                    ipv6Mode = ipv6Mode
                 ) { candidates ->
                     configGenerator.generateConfig(
                         candidates,
@@ -349,6 +366,7 @@ class BoxVpnService : VpnService() {
                 }
                 
             } catch (e: CancellationException) {
+                Log.d(TAG, "Start cancelled/superseded (gen=$generation, current=${lifecycleGeneration.get()}, stopping=${isStopping.get()})")
                 throw e
             } catch (e: Exception) {
                 if (!isLifecycleCurrent(generation)) {
@@ -369,7 +387,12 @@ class BoxVpnService : VpnService() {
         }
         synchronized(lifecycleLock) {
             // 仅当仍是最新代次时登记为当前 startJob，避免覆盖更新的启动。
-            if (generation == lifecycleGeneration.get()) startJob = job
+            if (generation == lifecycleGeneration.get()) {
+                startJob = job
+                startJobGeneration = generation
+            } else {
+                Log.d(TAG, "Start not registered, superseded (gen=$generation, current=${lifecycleGeneration.get()})")
+            }
         }
     }
 
@@ -378,7 +401,10 @@ class BoxVpnService : VpnService() {
      * 因此这里不会与另一次初始化并发；覆盖 platformInterface/commandServer
      * 前先释放旧资源，部分创建失败也立即清理，杜绝旧核心/监控泄漏叠加。
      */
-    private suspend fun initializeLibbox(configContent: String) {
+    private suspend fun initializeLibbox(
+        configContent: String,
+        ipv6Mode: org.example.fireflyvpn.data.model.IPv6RoutingMode
+    ) {
         withContext(Dispatchers.IO) {
             cleanupResources()
             try {
@@ -400,7 +426,7 @@ class BoxVpnService : VpnService() {
                 Log.d(TAG, "Config content length: ${configContent.length}")
 
                 // 创建平台接口并启动网络监控（先建本地引用，成功后再在锁内发布）
-                val newPlatformInterface = BoxPlatformInterface(this@BoxVpnService)
+                val newPlatformInterface = BoxPlatformInterface(this@BoxVpnService, ipv6Mode)
                 newPlatformInterface.startNetworkMonitor()
                 synchronized(resourceLock) { platformInterface = newPlatformInterface }
 
@@ -925,6 +951,7 @@ class BoxVpnService : VpnService() {
         internalSocksPort: Int,
         restoreSelection: Boolean = false,
         generation: Long,
+        ipv6Mode: org.example.fireflyvpn.data.model.IPv6RoutingMode,
         buildConfig: (List<Node>) -> String
     ) {
         val rejected = mutableListOf<RejectedNode>()
@@ -932,7 +959,7 @@ class BoxVpnService : VpnService() {
             val startedNodes = NodeStartupIsolation.start(nodes, selectedNodeId, buildConfig,
                 start = { config ->
                     deleteLegacyConfigFile()
-                    initializeLibbox(config)
+                    initializeLibbox(config, ipv6Mode)
                 },
                 cleanup = { cleanupResources() },
                 onRejected = { rejected += it })
@@ -1009,14 +1036,25 @@ class BoxVpnService : VpnService() {
         // 代次递增 + 取消排队中的启动/重启：停止后旧操作不得复活，
         // 排队启动不得在停止后把旧节点短暂连上。正在原生初始化的操作
         // 取消不掉，但会在发布前发现代次过期并自行拆掉核心。
+        val stopGeneration: Long
         val pendingStart: Job?
         val pendingRestart: Job?
         synchronized(lifecycleLock) {
-            lifecycleGeneration.incrementAndGet()
-            pendingStart = startJob
-            pendingRestart = restartJob
-            pendingStart?.cancel()
-            pendingRestart?.cancel()
+            stopGeneration = lifecycleGeneration.incrementAndGet()
+            // 只 join 代次更旧的启动/重启：更新的启动正在 join 本次
+            // 停止（previousStop），反向再 join 它必然死锁。更新的
+            // 操作照样取消，它会在发布前发现代次过期自行拆核心，
+            // 本次清理靠 lifecycleMutex 与它串行，不并发进核心。
+            pendingStart = startJob?.takeIf { startJobGeneration < stopGeneration }
+            pendingRestart = restartJob?.takeIf { restartJobGeneration < stopGeneration }
+            if (startJob != null && pendingStart == null) {
+                Log.w(TAG, "Stop cancels newer start without joining (stopGen=$stopGeneration, startGen=$startJobGeneration)")
+            }
+            if (restartJob != null && pendingRestart == null) {
+                Log.w(TAG, "Stop cancels newer restart without joining (stopGen=$stopGeneration, restartGen=$restartJobGeneration)")
+            }
+            startJob?.cancel()
+            restartJob?.cancel()
         }
         notificationUpdatesEnabled = false
 
@@ -1061,7 +1099,10 @@ class BoxVpnService : VpnService() {
                 stopVpnInternal(stopStartId)
             }
         }
-        synchronized(lifecycleLock) { stopJob = job }
+        synchronized(lifecycleLock) {
+            stopJob = job
+            stopJobGeneration = stopGeneration
+        }
     }
     
     private fun restartVpn() {
@@ -1237,7 +1278,7 @@ class BoxVpnService : VpnService() {
                         markPendingStartNode(restartNode.id)
                         startWithNodeIsolation(
                             listOf(restartNode), restartNode.id, savedNodeName, internalSocksPort,
-                            generation = generation
+                            generation = generation, ipv6Mode = ipv6Mode
                         ) { candidates ->
                             configGenerator.generateConfig(
                                 candidates,
@@ -1258,6 +1299,7 @@ class BoxVpnService : VpnService() {
                 }
                 if (!isRunning && isLifecycleCurrent(generation)) stopVpn()
             } catch (error: CancellationException) {
+                Log.d(TAG, "Restart cancelled/superseded (gen=$generation, current=${lifecycleGeneration.get()}, stopping=${isStopping.get()})")
                 throw error
             } catch (error: Exception) {
                 if (!isLifecycleCurrent(generation)) {
@@ -1273,7 +1315,10 @@ class BoxVpnService : VpnService() {
             }
         }
         synchronized(lifecycleLock) {
-            if (restartJob?.isActive != true) restartJob = job
+            if (restartJob?.isActive != true) {
+                restartJob = job
+                restartJobGeneration = generation
+            }
         }
     }
 

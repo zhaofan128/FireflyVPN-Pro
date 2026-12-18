@@ -166,11 +166,7 @@ class SingBoxConfigGenerator {
             })
             add("dns", JsonObject().apply {
                 add("servers", JsonArray().apply {
-                    add(JsonObject().apply {
-                        addProperty("tag", "dns-direct")
-                        addProperty("address", "tls://${AppConfig.VPN_DNS_PRIMARY}")
-                        addProperty("detour", "direct")
-                    })
+                    add(createTlsDnsServer("dns-direct", "direct"))
                     add(createNodeDomainDnsServer("dns-local"))
                 })
                 add("rules", JsonArray().apply {
@@ -245,11 +241,7 @@ class SingBoxConfigGenerator {
             // dns-direct，避免国内解析器返回污染/就近 IP 扭曲测速结果。
             add("dns", JsonObject().apply {
                 add("servers", JsonArray().apply {
-                    add(JsonObject().apply {
-                        addProperty("tag", "dns-direct")
-                        addProperty("address", "tls://${AppConfig.VPN_DNS_PRIMARY}")
-                        addProperty("detour", "direct")
-                    })
+                    add(createTlsDnsServer("dns-direct", "direct"))
                     add(createNodeDomainDnsServer("dns-local"))
                 })
                 val nodeDomains = nodes
@@ -340,27 +332,37 @@ class SingBoxConfigGenerator {
      * final/规则），无普通域名泄漏面扩大。
      */
     private fun createNodeDomainDnsServer(tag: String): JsonObject = JsonObject().apply {
+        // 新版 typed 格式：type/server/server_port/path/tls 分开下发。
+        // 旧写法 address="https://223.5.5.5/dns-query" 再混 tls 块，
+        // 新核心不认，节点域名解析失败表现为连接 1 秒断开。
+        addProperty("type", "https")
         addProperty("tag", tag)
-        addProperty("address", AppConfig.NODE_DOMAIN_DNS_DOH_URL)
+        addProperty("server", AppConfig.NODE_DOMAIN_DNS_SERVER)
+        addProperty("server_port", AppConfig.NODE_DOMAIN_DNS_PORT)
+        addProperty("path", AppConfig.NODE_DOMAIN_DNS_PATH)
         add("tls", JsonObject().apply {
             addProperty("server_name", AppConfig.NODE_DOMAIN_DNS_TLS_SERVER_NAME)
         })
         addProperty("detour", "direct")
     }
 
+    /** DoT 服务器（新版 typed 格式），禁止再用 legacy address="tls://..."。 */
+    private fun createTlsDnsServer(tag: String, detour: String): JsonObject = JsonObject().apply {
+        addProperty("type", "tls")
+        addProperty("tag", tag)
+        addProperty("server", AppConfig.VPN_DNS_PRIMARY)
+        addProperty("detour", detour)
+    }
+
     private fun createDnsConfig(proxyMode: ProxyMode, nodeDomains: List<String>, ipv6Mode: IPv6RoutingMode): JsonObject {
         val servers = JsonArray().apply {
-            add(JsonObject().apply {
-                addProperty("tag", "google")
-                addProperty("address", "tls://${AppConfig.VPN_DNS_PRIMARY}")
-                // P0-2 防 DNS 泄漏：final DNS 的 DoT 必须经 proxy 隧道发出，
-                // 本地网络/运营商看不到查询域名，解析器看到的是节点出口 IP。
-                // 取舍：节点不通时普通域名解析随之失败（fail-closed，不回退直连
-                // 泄漏）；节点服务器域名有下方 local 规则单独解析，不依赖隧道，
-                // 故不会形成“解析不了节点→连不上隧道”的死锁。节点失效的发现与
-                // 切换由健康检查/恢复路径的底层探测负责，配置层优先防泄漏。
-                addProperty("detour", "proxy")
-            })
+            // P0-2 防 DNS 泄漏：final DNS 的 DoT 必须经 proxy 隧道发出，
+            // 本地网络/运营商看不到查询域名，解析器看到的是节点出口 IP。
+            // 取舍：节点不通时普通域名解析随之失败（fail-closed，不回退直连
+            // 泄漏）；节点服务器域名有下方 local 规则单独解析，不依赖隧道，
+            // 故不会形成“解析不了节点→连不上隧道”的死锁。节点失效的发现与
+            // 切换由健康检查/恢复路径的底层探测负责，配置层优先防泄漏。
+            add(createTlsDnsServer("google", "proxy"))
             // 仅供节点服务器域名解析（见下方规则），普通域名仍走上方
             // 经隧道的 google，不回退本地/明文解析。
             add(createNodeDomainDnsServer("local"))
@@ -416,12 +418,14 @@ class SingBoxConfigGenerator {
                 // IPv4 地址 (总是添加，否则 DNS 劫持会报错 "need one more IPv4 address")
                 addProperty("inet4_address", "172.19.0.1/30")
                 
-                // IPv6 地址 (启用/优先/仅模式下添加)
-                if (ipv6Mode != IPv6RoutingMode.DISABLED) {
-                    // 使用 GUA 地址而非 ULA，防止 Android 认为无 IPv6 互联网连接
-                    // 必须使用 /126 或更小掩码，因为 system stack 需要至少一个额外的 IPv6 地址用于网关/路由
-                    addProperty("inet6_address", "2001:db8::1/126")
-                }
+                // IPv6 地址：所有模式都下发，与 Builder 的 ::/0 捕获一致。
+                // DISABLED 语义是“捕获后 reject 黑洞防泄漏”（见 route 的
+                // ip_version=6 reject + DNS ipv4_only），不是不建 v6 接口；
+                // 此前 DISABLED 不下发地址/路由、Builder 却补占位地址加
+                // ::/0，两边不一致可致 TUN 建立失败/连接后立即断开。
+                // 使用 GUA 地址而非 ULA，防止 Android 认为无 IPv6 互联网连接
+                // 必须使用 /126 或更小掩码，因为 system stack 需要至少一个额外的 IPv6 地址用于网关/路由
+                addProperty("inet6_address", "2001:db8::1/126")
                 addProperty("mtu", mtu)
                 addProperty("auto_route", true)
                 addProperty("strict_route", true)
@@ -432,10 +436,9 @@ class SingBoxConfigGenerator {
                     if (ipv6Mode != IPv6RoutingMode.ONLY) {
                         add("0.0.0.0/0")
                     }
-                    // IPv6 全局路由 (启用/优先/仅模式下添加)
-                    if (ipv6Mode != IPv6RoutingMode.DISABLED) {
-                        add("::/0")
-                    }
+                    // IPv6 全局路由：所有模式都加（含 DISABLED 的捕获黑洞，
+                    // 与 Builder addRoute("::", 0) 严格一致）。
+                    add("::/0")
                 })
                 
                 addProperty("stack", tunStackMode.configValue)

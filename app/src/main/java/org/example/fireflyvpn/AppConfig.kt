@@ -75,7 +75,11 @@ object AppConfig {
     // 节点服务器域名专用解析：AliDNS DoH(443) 按 IP 直连，避免运营商封
     // DoT 的 853 端口时域名节点全超时；证书 SAN 为 dns.alidns.com，
     // 配置中须显式 tls.server_name。仅用于节点域名，不解析普通域名。
-    const val NODE_DOMAIN_DNS_DOH_URL = "https://223.5.5.5/dns-query"
+    // sing-box 新版 typed DNS 格式拆分字段（旧 address URL + tls 混写会被
+    // 新核心拒绝/忽略，表现为连接后立即断开，禁止再拼 legacy address）。
+    const val NODE_DOMAIN_DNS_SERVER = "223.5.5.5"
+    const val NODE_DOMAIN_DNS_PORT = 443
+    const val NODE_DOMAIN_DNS_PATH = "/dns-query"
     const val NODE_DOMAIN_DNS_TLS_SERVER_NAME = "dns.alidns.com"
     const val VPN_HEALTH_CHECK_INTERVAL_MS = 8_000L
     const val VPN_HEALTH_CHECK_INITIAL_DELAY_MS = 6_000L
