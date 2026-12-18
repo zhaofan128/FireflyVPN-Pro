@@ -274,7 +274,10 @@ class SingBoxConfigGenerator {
             add(JsonObject().apply {
                 addProperty("tag", "google")
                 addProperty("address", "tls://${AppConfig.VPN_DNS_PRIMARY}")
-                addProperty("detour", "proxy") // DNS走代理组
+                // DNS 兜底：DoT 本身加密防污染，改走 direct 而非 proxy，
+                // 节点失效时域名仍可解析，避免“连上没网”被 DNS 死锁放大；
+                // 取舍：8.8.8.8:853 若被封锁则解析失败，此时 CN/节点域名仍走 local。
+                addProperty("detour", "direct")
             })
             add(JsonObject().apply {
                 addProperty("tag", "local")
@@ -542,6 +545,16 @@ class SingBoxConfigGenerator {
         return outbound
     }
     
+    private val utlsFingerprintWhitelist = setOf(
+        "chrome", "firefox", "safari", "ios", "android", "edge", "360", "qq", "random"
+    )
+
+    private fun sanitizedFingerprint(value: String?): String? =
+        value?.trim()?.lowercase()?.takeIf { it in utlsFingerprintWhitelist }
+
+    private fun sanitizedPacketEncoding(value: String?): String? =
+        value?.trim()?.lowercase()?.takeIf { it == "xudp" }
+
     private fun createVlessOutbound(node: Node): JsonObject {
         val rawLink = node.getRawLinkPlain()
         val uri = Uri.parse(rawLink)
@@ -551,8 +564,8 @@ class SingBoxConfigGenerator {
             addProperty("server", node.server)
             addProperty("server_port", node.port)
             addProperty("uuid", uri.userInfo ?: "")
-            addProperty("flow", uri.getQueryParameter("flow") ?: "")
-            queryParamFirst(uri, "packetEncoding", "packet_encoding")?.let { addProperty("packet_encoding", it) }
+            uri.getQueryParameter("flow")?.trim()?.takeIf { it.isNotEmpty() }?.let { addProperty("flow", it) }
+            sanitizedPacketEncoding(queryParamFirst(uri, "packetEncoding", "packet_encoding"))?.let { addProperty("packet_encoding", it) }
             
             val security = uri.getQueryParameter("security")
             if (security == "tls" || security == "reality") {
@@ -572,10 +585,10 @@ class SingBoxConfigGenerator {
                         })
                     }
                     val fingerprint = queryParamFirst(uri, "fp", "fingerprint", "client-fingerprint")
-                    if (!fingerprint.isNullOrBlank()) {
+                    if (sanitizedFingerprint(fingerprint) != null) {
                         add("utls", JsonObject().apply {
                             addProperty("enabled", true)
-                            addProperty("fingerprint", fingerprint)
+                            addProperty("fingerprint", sanitizedFingerprint(fingerprint))
                         })
                     }
                     addProperty("insecure", queryParamEnabled(uri, "allowInsecure", "allow_insecure", "insecure", "skip-cert-verify"))
@@ -584,12 +597,16 @@ class SingBoxConfigGenerator {
             
             val transport = resolveUriTransportType(uri)
             NodeConfigurationPolicy.requireSupportedTransport(transport)
+            // Reality 只支持 TCP(RAW) 传输，reality+ws/grpc 等组合会让核心 abort，必须拒绝
+            if (security == "reality" && transport !in setOf("", "tcp", "raw", "none")) {
+                throw IllegalArgumentException("Reality 节点不支持 $transport 传输")
+            }
             if (isSupportedTransport(transport)) {
                 add("transport", createTransport(transport, uri))
             }
         }
     }
-    
+
     private fun createVmessOutbound(node: Node): JsonObject {
         val rawLink = node.getRawLinkPlain()
         val base64Content = rawLink.removePrefix("vmess://").substringBefore("#")
@@ -605,7 +622,7 @@ class SingBoxConfigGenerator {
             addProperty("security", parseJsonString(vmessConfig.get("scy")) ?: parseJsonString(vmessConfig.get("security")) ?: "auto")
             parseJsonBoolean(vmessConfig.get("global_padding"))?.let { addProperty("global_padding", it) }
             parseJsonBoolean(vmessConfig.get("authenticated_length"))?.let { addProperty("authenticated_length", it) }
-            (parseJsonString(vmessConfig.get("packetEncoding")) ?: parseJsonString(vmessConfig.get("packet_encoding")))
+            sanitizedPacketEncoding(parseJsonString(vmessConfig.get("packetEncoding")) ?: parseJsonString(vmessConfig.get("packet_encoding")))
                 ?.let { addProperty("packet_encoding", it) }
             
             val tls = parseJsonString(vmessConfig.get("tls"))
@@ -633,10 +650,10 @@ class SingBoxConfigGenerator {
                     val fingerprint = parseJsonString(vmessConfig.get("fp"))
                         ?: parseJsonString(vmessConfig.get("fingerprint"))
                         ?: parseJsonString(vmessConfig.get("client-fingerprint"))
-                    if (!fingerprint.isNullOrBlank()) {
+                    if (sanitizedFingerprint(fingerprint) != null) {
                         add("utls", JsonObject().apply {
                             addProperty("enabled", true)
-                            addProperty("fingerprint", fingerprint)
+                            addProperty("fingerprint", sanitizedFingerprint(fingerprint))
                         })
                     }
                 })
@@ -670,10 +687,10 @@ class SingBoxConfigGenerator {
                     add("alpn", JsonArray().apply { alpnValues.forEach { add(it) } })
                 }
                 val fingerprint = queryParamFirst(uri, "fp", "fingerprint", "client-fingerprint")
-                if (!fingerprint.isNullOrBlank()) {
+                if (sanitizedFingerprint(fingerprint) != null) {
                     add("utls", JsonObject().apply {
                         addProperty("enabled", true)
-                        addProperty("fingerprint", fingerprint)
+                        addProperty("fingerprint", sanitizedFingerprint(fingerprint))
                     })
                 }
                 addProperty("insecure", queryParamEnabled(uri, "allowInsecure", "allow_insecure", "insecure", "skip-cert-verify"))
@@ -732,10 +749,10 @@ class SingBoxConfigGenerator {
                     add("alpn", JsonArray().apply { alpnValues.forEach { add(it) } })
                 }
                 val fingerprint = queryParamFirst(uri, "fp", "fingerprint", "client-fingerprint")
-                if (!fingerprint.isNullOrBlank()) {
+                if (sanitizedFingerprint(fingerprint) != null) {
                     add("utls", JsonObject().apply {
                         addProperty("enabled", true)
-                        addProperty("fingerprint", fingerprint)
+                        addProperty("fingerprint", sanitizedFingerprint(fingerprint))
                     })
                 }
             })
@@ -781,10 +798,10 @@ class SingBoxConfigGenerator {
                 if (alpnValues.isNotEmpty()) {
                     add("alpn", JsonArray().apply { alpnValues.forEach { add(it) } })
                 }
-                if (!fingerprint.isNullOrBlank()) {
+                if (sanitizedFingerprint(fingerprint) != null) {
                     add("utls", JsonObject().apply {
                         addProperty("enabled", true)
-                        addProperty("fingerprint", fingerprint)
+                        addProperty("fingerprint", sanitizedFingerprint(fingerprint))
                     })
                 }
             })
@@ -819,10 +836,10 @@ class SingBoxConfigGenerator {
                 if (alpnValues.isNotEmpty()) {
                     add("alpn", JsonArray().apply { alpnValues.forEach { add(it) } })
                 }
-                if (!fingerprint.isNullOrBlank()) {
+                if (sanitizedFingerprint(fingerprint) != null) {
                     add("utls", JsonObject().apply {
                         addProperty("enabled", true)
-                        addProperty("fingerprint", fingerprint)
+                        addProperty("fingerprint", sanitizedFingerprint(fingerprint))
                     })
                 }
             })

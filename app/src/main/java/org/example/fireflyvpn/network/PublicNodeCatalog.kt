@@ -10,6 +10,7 @@ import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.example.fireflyvpn.AppConfig
+import org.example.fireflyvpn.util.NodeCompatibility
 import java.io.IOException
 
 /**
@@ -105,7 +106,10 @@ object PublicNodeCatalog {
     }
 
     private fun parseNodes(parser: SubscriptionParser, content: String) =
-        parser.parseSubscription(content).distinctBy { it.getRawLinkPlain().trim() }
+        // 入库前用与连接路径相同的结构校验过滤坏节点（如 Reality+WS），不进列表防闪退
+        NodeCompatibility.filterStructure(
+            parser.parseSubscription(content).distinctBy { it.getRawLinkPlain().trim() }
+        ).nodes
 
     private suspend fun fetchRemote(assetName: String, api: ApiService): String? {
         val cached = remoteCache[assetName]

@@ -1047,7 +1047,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val skippedCount: Int
                 
                 if (isVpnRunning) {
-                    val compatible = withContext(Dispatchers.IO) { NodeCompatibility.filter(currentNodes) }
+                    val compatible = withContext(Dispatchers.IO) { NodeCompatibility.filterStructure(currentNodes) }
                     recordRejectedNodes(compatible.rejected)
                     skippedCount = compatible.rejected.size
                     testNodes = compatible.nodes
@@ -2944,7 +2944,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val latestSnapshot = currentNodeListSnapshot()
                 val compatible = withContext(Dispatchers.IO) {
                     setupLibboxForConfigCheck()
-                    NodeCompatibility.filter(latestSnapshot)
+                    NodeCompatibility.filterStructure(latestSnapshot)
                 }
                 recordRejectedNodes(compatible.rejected)
                 var workingNodes = selectNodesForAutoTest(compatible.nodes, config).map { node ->

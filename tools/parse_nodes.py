@@ -223,6 +223,9 @@ def parse_link(link):
         insecure = truthy(q1(q, "allowInsecure", "insecure", "insecure", "skip-cert-verify", default="0"))
         alpn = q1(q, "alpn")
         if scheme == "vless":
+            # Reality 只支持 TCP(RAW)，reality+ws/grpc 等组合会让 sing-box 核心 abort，采集时直接丢弃
+            if security == "reality" and str(network).lower() not in ("", "tcp", "raw", "none"):
+                return None
             out = {"type": "vless", "server": server, "server_port": port, "uuid": auth}
             flow = normalize_flow(q1(q, "flow"))
             if flow:
