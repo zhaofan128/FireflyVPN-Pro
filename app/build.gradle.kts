@@ -53,8 +53,8 @@ android {
         buildConfigField("String", "API_BASE_URL", "\"$backendOrigin\"")
         minSdk = 24
         targetSdk = 35
-        versionCode = 36
-        versionName = "3.2.9"
+        versionCode = 37
+        versionName = "3.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

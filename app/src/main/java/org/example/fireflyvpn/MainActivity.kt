@@ -78,6 +78,7 @@ import org.example.fireflyvpn.ui.screens.UnlockTestResultScreen
 import org.example.fireflyvpn.rules.ui.RuleDetailScreen
 import org.example.fireflyvpn.rules.ui.RuleManagementScreen
 import org.example.fireflyvpn.rules.ui.RuleManagementViewModel
+import org.example.fireflyvpn.service.ServiceManager
 import org.example.fireflyvpn.ui.theme.FireflyVPNTheme
 import org.example.fireflyvpn.viewmodel.MainViewModel
 import org.example.fireflyvpn.viewmodel.NodeImportResult
@@ -158,6 +159,21 @@ class MainActivity : ComponentActivity() {
                     appSnackbarMessageQueue.send(
                         AppSnackbarMessage(message, appMessageDurationMillis(message))
                     )
+                }
+            }
+
+            // VPN 启动/重启失败等 ServiceManager 错误直达 Snackbar 并
+            // 抢占当前提示，不进普通消息队列排队，用户能立刻看到原因。
+            LaunchedEffect(Unit) {
+                ServiceManager.errorMessage.filterNotNull().collect { message ->
+                    ServiceManager.clearError()
+                    appSnackbarHostState.currentSnackbarData?.dismiss()
+                    withTimeoutOrNull(appMessageDurationMillis(message)) {
+                        appSnackbarHostState.showSnackbar(
+                            message = message,
+                            duration = SnackbarDuration.Indefinite
+                        )
+                    }
                 }
             }
 

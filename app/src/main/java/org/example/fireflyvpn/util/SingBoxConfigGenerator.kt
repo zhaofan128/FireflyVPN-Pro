@@ -166,7 +166,7 @@ class SingBoxConfigGenerator {
             })
             add("dns", JsonObject().apply {
                 add("servers", JsonArray().apply {
-                    add(createTlsDnsServer("dns-direct", "direct"))
+                    add(createTlsDnsServer("dns-direct"))
                     add(createNodeDomainDnsServer("dns-local"))
                 })
                 add("rules", JsonArray().apply {
@@ -241,7 +241,7 @@ class SingBoxConfigGenerator {
             // dns-direct，避免国内解析器返回污染/就近 IP 扭曲测速结果。
             add("dns", JsonObject().apply {
                 add("servers", JsonArray().apply {
-                    add(createTlsDnsServer("dns-direct", "direct"))
+                    add(createTlsDnsServer("dns-direct"))
                     add(createNodeDomainDnsServer("dns-local"))
                 })
                 val nodeDomains = nodes
@@ -343,15 +343,21 @@ class SingBoxConfigGenerator {
         add("tls", JsonObject().apply {
             addProperty("server_name", AppConfig.NODE_DOMAIN_DNS_TLS_SERVER_NAME)
         })
-        addProperty("detour", "direct")
+        // 不写 detour：默认即直连。写 detour="direct" 指向空 direct
+        // outbound 会被 sing-box 1.13 拒绝（detour to an empty direct
+        // outbound makes no sense），核心启动即失败、连接秒断。
     }
 
-    /** DoT 服务器（新版 typed 格式），禁止再用 legacy address="tls://..."。 */
-    private fun createTlsDnsServer(tag: String, detour: String): JsonObject = JsonObject().apply {
+    /**
+     * DoT 服务器（新版 typed 格式），禁止再用 legacy address="tls://..."。
+     * detour=null 表示默认直连：不要写 detour="direct"，空 direct
+     * outbound 会被核心拒绝启动（见 createNodeDomainDnsServer）。
+     */
+    private fun createTlsDnsServer(tag: String, detour: String? = null): JsonObject = JsonObject().apply {
         addProperty("type", "tls")
         addProperty("tag", tag)
         addProperty("server", AppConfig.VPN_DNS_PRIMARY)
-        addProperty("detour", detour)
+        if (detour != null) addProperty("detour", detour)
     }
 
     private fun createDnsConfig(proxyMode: ProxyMode, nodeDomains: List<String>, ipv6Mode: IPv6RoutingMode): JsonObject {

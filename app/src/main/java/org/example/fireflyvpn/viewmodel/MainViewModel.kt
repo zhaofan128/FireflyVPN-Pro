@@ -504,15 +504,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         
-        // 监听 ServiceManager 的错误消息
-        viewModelScope.launch {
-            ServiceManager.errorMessage.collect { message ->
-                if (message != null) {
-                    _error.value = message
-                    ServiceManager.clearError()
-                }
-            }
-        }
+        // ServiceManager.errorMessage 由 MainActivity UI 直接收集并优先
+        // 显示 Snackbar，不再经 _error 普通消息队列转发——队列会被
+        // 远程配置等提示堵住，VPN 启动失败原因迟迟看不到。
         
 
         // 监听自动选择 (当已连接 && 自动模式 && 有延迟数据时触发)
@@ -2505,6 +2499,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun checkNotice() {
+        if (!AppConfig.HAS_REMOTE_BACKEND) return
         val result = fetchClientCatalog(useRecentCache = false)
         result.onSuccess { catalog ->
             val noticeInfo = catalog.notice
@@ -2537,6 +2532,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * @param isAuto 是否为自动检查 (不显示"已是最新"提示)
      */
     fun checkUpdate(isAuto: Boolean = false, trackStartupSplash: Boolean = false) {
+        if (!AppConfig.HAS_REMOTE_BACKEND) {
+            // 占位后端静默跳过；启动图等待标记仍须完成，避免卡住。
+            if (trackStartupSplash) _startupUpdateCheckCompleted.value = true
+            return
+        }
         viewModelScope.launch {
             if (trackStartupSplash) {
                 _startupUpdateCheckCompleted.value = false
@@ -2607,6 +2607,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun fetchClientCatalog(useRecentCache: Boolean): Result<ClientCatalogInfo> {
+        if (!AppConfig.HAS_REMOTE_BACKEND) {
+            return Result.failure(IOException("远程后端未配置"))
+        }
         val now = System.currentTimeMillis()
         val cached = cachedClientCatalog
         if (useRecentCache && cached != null && now - cachedClientCatalogAt <= CLIENT_CATALOG_CACHE_MS) {

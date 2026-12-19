@@ -33,6 +33,9 @@ object AppConfig {
 
     // API 地址由构建环境提供，默认使用保留的示例域名。
     const val API_BASE_URL = BuildConfig.API_BASE_URL
+    // 构建未注入 FIREFLY_API_BASE_URL 时是保留示例域名，远程公告/更新
+    // 检查必然失败，必须静默跳过，不能每次启动弹“远程配置请求失败”。
+    val HAS_REMOTE_BACKEND = !API_BASE_URL.contains("example.invalid", ignoreCase = true)
     const val BOOTSTRAP_URL = "$API_BASE_URL/api/v2/bootstrap"
     const val SUBSCRIPTION_URL = "$API_BASE_URL/api/v2/subscriptions"
     const val USAGE_REPORT_URL = "$API_BASE_URL/api/v2/usage/report"
