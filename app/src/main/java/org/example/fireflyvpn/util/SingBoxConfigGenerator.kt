@@ -360,6 +360,25 @@ class SingBoxConfigGenerator {
         if (detour != null) addProperty("detour", detour)
     }
 
+    /**
+     * DoH 服务器（typed 格式，443 端口）。
+     * final DNS 改用 DoH 而非 DoT(853)：大量免费/公共节点只放行
+     * 80/443 出口，853 被封时隧道能连但所有域名解析超时，表现为
+     * “连上、VPN 图标在、上不了外网”（v3.3.0 真机实测）。
+     * DoH 同样经 proxy 隧道发出，防泄漏效果不变。
+     */
+    private fun createHttpsDnsServer(tag: String, detour: String? = null): JsonObject = JsonObject().apply {
+        addProperty("type", "https")
+        addProperty("tag", tag)
+        addProperty("server", AppConfig.VPN_DNS_PRIMARY)
+        addProperty("server_port", 443)
+        addProperty("path", "/dns-query")
+        add("tls", JsonObject().apply {
+            addProperty("server_name", "dns.google")
+        })
+        if (detour != null) addProperty("detour", detour)
+    }
+
     private fun createDnsConfig(proxyMode: ProxyMode, nodeDomains: List<String>, ipv6Mode: IPv6RoutingMode): JsonObject {
         val servers = JsonArray().apply {
             // P0-2 防 DNS 泄漏：final DNS 的 DoT 必须经 proxy 隧道发出，
@@ -368,7 +387,7 @@ class SingBoxConfigGenerator {
             // 泄漏）；节点服务器域名有下方 local 规则单独解析，不依赖隧道，
             // 故不会形成“解析不了节点→连不上隧道”的死锁。节点失效的发现与
             // 切换由健康检查/恢复路径的底层探测负责，配置层优先防泄漏。
-            add(createTlsDnsServer("google", "proxy"))
+            add(createHttpsDnsServer("google", "proxy"))
             // 仅供节点服务器域名解析（见下方规则），普通域名仍走上方
             // 经隧道的 google，不回退本地/明文解析。
             add(createNodeDomainDnsServer("local"))
@@ -449,7 +468,7 @@ class SingBoxConfigGenerator {
                 
                 addProperty("stack", tunStackMode.configValue)
                 addProperty("sniff", true)
-                addProperty("sniff_override_destination", true)
+                addProperty("sniff_override_destination", false)
             })
 
             if (lanProxy.enabled) {
